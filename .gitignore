@@ -1,0 +1,11 @@
+build/
+/trial-*/
+/backup/
+/check/
+/PreviewTrial/
+__pycache__/
+*.zip
+*.obj
+*.out.json
+/ref/*.h
+!/ref/figures.h

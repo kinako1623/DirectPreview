@@ -272,7 +272,10 @@ struct Screen {
     }
     bool draw(Queue& q,Frame& f,HWND parent,Rect r,Rect area) {
         auto dc=q.screen.Get();
-        if(!chain && !init(parent,q.dst.Get(),r))return false;
+        if(!chain){
+            close(); // a failed attempt may have left its window behind
+            if(!init(parent,q.dst.Get(),r))return false;
+        }
         if(!IsWindow(child) || GetParent(child)!=parent)return false;
         if(width!=UINT(r.w) || height!=UINT(r.h)) {
             dc->OMSetRenderTargets(0,nullptr,nullptr);

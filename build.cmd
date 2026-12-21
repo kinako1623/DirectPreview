@@ -1,8 +1,8 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-if not defined AVIHOOK set "AVIHOOK=%~dp0..\..\AviHook"
-if not defined AVIUTL2_SDK set "AVIUTL2_SDK=%~dp0..\..\..\NexUtl\aviutl2_sdk"
+if not defined AVIHOOK set "AVIHOOK=%~dp0..\AviHook"
+if not defined AVIUTL2_SDK set "AVIUTL2_SDK=%~dp0..\..\NexUtl\aviutl2_sdk"
 if not defined VSCMD_VER call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
 set "kit=%AVIHOOK%\dist\AviHook"
 if not exist build mkdir build

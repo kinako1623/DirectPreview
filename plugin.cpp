@@ -38,10 +38,11 @@ bool ready=false,failed=false,layoutKnown=false,preload=false,remembered=false;
 int failure=0;
 // Switches read from PreviewBench.flag at each playback, for A/B runs in one build.
 struct BenchOptions { bool seed=true,recover=true,verify=false; } bench;
+// A busy GPU can miss one deadline. Leave the GPU path only after three failures in a row.
+int sendFailures=0,drawFailures=0;
+bool persistent(int& count){return ++count>=3 || !bench.recover;}
 std::atomic<bool> gpuFigures{false};
 preview::FigurePainter painter;
-// Until a playback's first display, reuse the last valid panel so prebuffered frames start small.
-bool fitted(){return ready || (bench.seed && !layoutKnown && remembered);}
 struct Layout {
     HWND window;
     preview::Rect box;
@@ -63,6 +64,15 @@ Layout layout(void* target) {
     memcpy(&zoom,p+0xe0,sizeof zoom);
     v.zoom=zoom?*zoom:-1;
     return v;
+}
+void* panel{};
+// Until a playback's first display, reuse the last valid panel so prebuffered frames start small.
+// The zoom may have changed while stopped, and a fixed zoom can't show small frames, so read it again.
+bool fitted(){
+    if(ready)return true;
+    if(!bench.seed || layoutKnown || !remembered || !panel || !IsWindow(last.window))return false;
+    const auto now=layout(panel);
+    return now.window==last.window && now.zoom==0;
 }
 struct Counts {
     uint64_t requests=0,scaled=0,displayed=0,bytes=0;
@@ -275,7 +285,11 @@ FigureBuffer** drawFigure(Figure* shape,FigureBuffer** out,void* scene,UINT w,UI
                 *out=make(memory,w,h,DXGI_FORMAT_R16G16B16A16_FLOAT);
                 return (*out)->texture;
             };
-            if(watching && painter.paint(dc,outline.data,allocate,clip)){
+            const bool painted=watching && painter.paint(dc,outline.data,allocate,clip);
+            // Without a texture there is nothing to hand back. Let the host draw it and handle the
+            // shortage. Only the empty holder (136 bytes) is lost.
+            if(painted && !(*out)->texture)*out=nullptr;
+            else if(painted){
                 if(clip){
                     ++stats.clipped;
                     stats.cameraClipped+=camera;
@@ -510,7 +524,8 @@ uintptr_t readFrame(void* out,Source* src) {
         queue.forget(out);
         if(direct && !bench.verify && (fitted() || (!layoutKnown && preload)) && !failed){
             try{gpu=send(out,src);}catch(...){gpu=false;}
-            if(!gpu && fitted() && !queue.full){failed=true;failure=2;}
+            if(gpu)sendFailures=0;
+            else if(fitted() && !queue.full && persistent(sendFailures)){failed=true;failure=2;}
             if(!gpu)preload=false;
         }
     }
@@ -552,6 +567,7 @@ uintptr_t displayFrame(void* target,void* image) {
            (last.window!=next.window || last.box.w!=next.box.w || last.box.h!=next.box.h || last.zoom!=next.zoom))
             queue.invalidate();
         last=next;
+        panel=target;
         layoutKnown=true;
         ready=last.valid();
         remembered=ready;
@@ -570,18 +586,23 @@ uintptr_t displayFrame(void* target,void* image) {
             else if(!shown){
                 *f={};
                 // A minimized or fixed-zoom panel can't take small frames. Drop them and keep
-                // the GPU path for when the panel is valid again, unless drawing itself failed.
-                if(ready || !bench.recover){failed=true;failure=3;++stats.missed;}
+                // the GPU path for when the panel is valid again, unless drawing itself keeps failing.
+                if(ready || !bench.recover){
+                    ++stats.missed;
+                    if(persistent(drawFailures)){failed=true;failure=3;}
+                }
                 else ++stats.dropped;
             }
             else {
+                drawFailures=0;
                 ++stats.presented;
                 const bool replay=f->replay;
                 if(replay)++stats.used;
                 if(proxyEnabled && queue.retain(*f,last.box) && !replay)++stats.created;
             }
         }
-        if(!shown && screen.child)screen.hide();
+        // After a single missed frame keep the previous picture instead of uncovering the host's old one.
+        if(!shown && screen.child && !(queued && ready && !failed))screen.hide();
     }
     uintptr_t ret=0;
     if(fallback.staging || !queued)ret=displayOriginal(target,image);
@@ -651,7 +672,7 @@ void onState(void*) {
         painter={};
         if(failed || !direct || !proxyEnabled)queue.invalidate();
         gpuClock.reset();
-        screen.close();color.reset();queue.finish();rendering={};ready=failed=layoutKnown=preload=false;failure=0;stats={};
+        screen.close();color.reset();queue.finish();rendering={};ready=failed=layoutKnown=preload=false;failure=sendFailures=drawFailures=0;stats={};
     }
 }
 bool install() try {
@@ -755,7 +776,7 @@ void proxyMode(HWND w,HINSTANCE){
 }
 EXTERN_C __declspec(dllexport) DWORD RequiredVersion(){return 2012200;}
 EXTERN_C __declspec(dllexport) COMMON_PLUGIN_TABLE* GetCommonPluginTable(){
-    static COMMON_PLUGIN_TABLE info{L"PreviewDirect",L"PreviewDirect 0.6.4 図形の GPU 描画"};
+    static COMMON_PLUGIN_TABLE info{L"PreviewDirect",L"PreviewDirect 0.6.5 図形の GPU 描画"};
     return &info;
 }
 EXTERN_C __declspec(dllexport) void RegisterPlugin(HOST_APP_TABLE* host){
