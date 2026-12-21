@@ -1,4 +1,5 @@
 #include "present.h"
+#include "figures.h"
 #include <cassert>
 #include <cstdio>
 #include <vector>
@@ -178,11 +179,46 @@ void testOddFootprint(ID3D11Device* dev){
     q.screen->Unmap(stage.Get(),0);
     puts("PASS: non-integer footprint matches the exact area average");
 }
+void testFigures(ID3D11Device* dev){
+    FigurePainter painter;
+    ComPtr<ID3D11DeviceContext> dc;
+    dev->GetImmediateContext(&dc);
+    float color[4]{1,0,0,1};
+    Outline polygon(9,9,color);
+    polygon.BeginFigure({0,0},D2D1_FIGURE_BEGIN_FILLED);
+    D2D1_POINT_2F triangle[]={{8,0},{0,8}};
+    polygon.AddLines(triangle,2);
+    polygon.EndFigure(D2D1_FIGURE_END_CLOSED);
+    assert(SUCCEEDED(polygon.Close()));
+    ComPtr<ID3D11Texture2D> stage;
+    D3D11_TEXTURE2D_DESC d{9,9,1,1,DXGI_FORMAT_R16G16B16A16_FLOAT,{1,0},D3D11_USAGE_STAGING,0,D3D11_CPU_ACCESS_READ};
+    assert(SUCCEEDED(dev->CreateTexture2D(&d,nullptr,&stage)));
+    for(int i=0;i<2;i++){
+        polygon.data.color[0]=float(1-i);
+        assert(painter.paint(dc.Get(),polygon.data));
+        D3D11_BOX box{0,0,0,9,9,1};
+        dc->CopySubresourceRegion(stage.Get(),0,0,0,0,painter.target.Get(),0,&box);
+        D3D11_MAPPED_SUBRESOURCE m{};
+        assert(SUCCEEDED(dc->Map(stage.Get(),0,D3D11_MAP_READ,0,&m)));
+        for(UINT y=0;y<9;y++)for(UINT x=0;x<9;x++){
+            auto p=reinterpret_cast<const WORD*>(static_cast<BYTE*>(m.pData)+y*m.RowPitch)+4*x;
+            WORD alpha=x+y<7?0x3c00:x+y==7?0x3800:0;
+            assert(p[3]==alpha && p[0]==(i?0:alpha) && !p[1] && !p[2]);
+        }
+        dc->Unmap(stage.Get(),0);
+    }
+    polygon.BeginFigure({1,1},D2D1_FIGURE_BEGIN_FILLED);
+    assert(FAILED(polygon.Close()));
+    polygon.data.width=1025;
+    assert(!painter.paint(dc.Get(),polygon.data));
+    puts("PASS: GPU coverage, fresh color, multiple contours and oversized fallback");
+}
 int main(){
     ComPtr<ID3D11Device> dev;
     assert(SUCCEEDED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&dev,nullptr,nullptr)));
     testQueue(dev.Get());
     testResize(dev.Get());
     testProxy(dev.Get());
+    testFigures(dev.Get());
     testOddFootprint(dev.Get());
 }

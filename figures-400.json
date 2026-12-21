@@ -1,0 +1,1 @@
+{"project":"Mixed400.aup2","timeout":14,"plays":[{"label":"run1","options":{"proxy":0,"figures":0,"verify":0}},{"label":"run2","options":{"proxy":0,"figures":1,"verify":0}},{"label":"run3","options":{"proxy":0,"figures":1,"verify":0}},{"label":"run4","options":{"proxy":0,"figures":0,"verify":0}}]}

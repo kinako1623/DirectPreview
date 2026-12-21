@@ -1,4 +1,5 @@
 #include "present.h"
+#include "figures.h"
 #include "hooks.h"
 #include "compatibility.h"
 #include "plugin2.h"
@@ -33,7 +34,9 @@ preview::Screen screen;
 bool ready=false,failed=false,layoutKnown=false,preload=false,remembered=false;
 int failure=0;
 // Switches read from PreviewBench.flag at each playback, for A/B runs in one build.
-struct BenchOptions { bool seed=true,recover=true; } bench;
+struct BenchOptions { bool seed=true,recover=true,verify=false; } bench;
+std::atomic<bool> gpuFigures{false};
+preview::FigurePainter painter;
 // Until a playback's first display, reuse the last valid panel so prebuffered frames start small.
 bool fitted(){return ready || (bench.seed && !layoutKnown && remembered);}
 struct Layout {
@@ -62,6 +65,7 @@ struct Counts {
     uint64_t requests=0,scaled=0,displayed=0,bytes=0;
     UINT storedW=0,storedH=0,resizes=0,centered=0;
     UINT jobs=0,hits=0,used=0,created=0;
+    UINT draws=0,shaderDraws=0;
     double renderMs=0;
     UINT format=0;
     uint64_t seeded=0,dropped=0,gpuFrames=0;
@@ -102,9 +106,67 @@ struct RenderTag {
 };
 RenderTag rendering;
 thread_local Source proxySource{};
+// AviUtl2 2.1.22. Only the vector branch of the built-in figure loader draws once per call.
+struct Figure {
+    BYTE pad[0x20];
+    void* path;
+    BYTE file[0x20];
+    UINT kind;
+};
+struct FigureBuffer {
+    BYTE pad[0x20];
+    void* service;
+    UINT w,h,format,reserved;
+    ID3D11Texture2D* texture;
+    BYTE tail[0x48];
+};
+static_assert(offsetof(Figure,kind)==0x48 && offsetof(FigureBuffer,texture)==0x38 && sizeof(FigureBuffer)==0x88);
+using DrawFigure=FigureBuffer**(*)(Figure*,FigureBuffer**,void*,UINT,UINT,const float*,float,BYTE,UINT);
+DrawFigure drawOriginal{};
+FigureBuffer** drawFigure(Figure* shape,FigureBuffer** out,void* scene,UINT w,UINT h,
+                          const float* rgba,float line,BYTE rounded,UINT format){
+    auto original=[&]{return drawOriginal(shape,out,scene,w,h,rgba,line,rounded,format);};
+    if(_ReturnAddress()!=base+0x29b9cf || !watching || !direct || !shape || !shape->path || !rgba ||
+       !w || !h || w>16384 || h>16384 || format || shape->kind==1 ||
+       (shape->kind==2 && (line*2>=w || line*2>=h)))return original();
+    auto service=*reinterpret_cast<BYTE* const*>(base+0x5c2918);
+    if(!service || *reinterpret_cast<UINT*>(service+0x138)!=DXGI_FORMAT_R16G16B16A16_FLOAT)return original();
+    auto dc=*reinterpret_cast<ID3D11DeviceContext**>(service+0x110);
+    if(!dc)return original();
+    const float offset=shape->kind==3?0.5f:0.f;
+    const float width=w-2*offset,height=h-2*offset;
+    float scale;
+    memcpy(&scale,static_cast<const BYTE*>(shape->path)+0x10,sizeof scale);
+    if(gpuFigures && width>0 && height>0 && w<=preview::FigurePainter::side && h<=preview::FigurePainter::side &&
+       !(scale>0 && (rounded || line*2<std::min(width*scale,height*scale)))){
+        preview::ComPtr<ID2D1PathGeometry> path;
+        using Path=ID2D1PathGeometry**(*)(void*,ID2D1PathGeometry**,float,float,float,float);
+        reinterpret_cast<Path>(base+0x29ce30)(shape->path,&path,offset,offset,width,height);
+        preview::Outline outline(w,h,rgba);
+        if(path && SUCCEEDED(path->Simplify(D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES,nullptr,0.0625f,&outline))
+           && SUCCEEDED(outline.Close())){
+            std::lock_guard lock(gate);
+            if(watching && painter.paint(dc,outline.data)){
+                auto memory=reinterpret_cast<void*(*)(size_t)>(base+0x2eb4c4)(sizeof(FigureBuffer));
+                memset(memory,0,sizeof(FigureBuffer));
+                auto make=reinterpret_cast<FigureBuffer*(*)(void*,UINT,UINT,UINT)>(base+0x1f4850);
+                *out=make(memory,w,h,DXGI_FORMAT_R16G16B16A16_FLOAT);
+                D3D11_BOX box{0,0,0,w,h,1};
+                dc->CopySubresourceRegion((*out)->texture,0,0,0,0,painter.target.Get(),0,&box);
+                ++stats.shaderDraws;
+                return out;
+            }
+        }
+    }
+    auto result=original();
+    std::lock_guard lock(gate);
+    ++stats.draws;
+    return result;
+}
 void clearProxies(void*){
     std::lock_guard lock(gate);
     rendering={};
+    painter={};
     queue.invalidate();
     if(!watching)queue.finish();
 }
@@ -318,13 +380,24 @@ uintptr_t readFrame(void* out,Source* src) {
     {
         std::lock_guard lock(gate);
         queue.forget(out);
-        if(direct && (fitted() || (!layoutKnown && preload)) && !failed){
+        if(direct && !bench.verify && (fitted() || (!layoutKnown && preload)) && !failed){
             try{gpu=send(out,src);}catch(...){gpu=false;}
             if(!gpu && fitted() && !queue.full){failed=true;failure=2;}
             if(!gpu)preload=false;
         }
     }
     uintptr_t ret=gpu?0:readOriginal(out,src);
+#ifdef PREVIEW_PIXEL_CHECK
+    if(bench.verify && !gpu && matchesPicture(out,src->w,src->h)){
+        int number{};
+        memcpy(&number,static_cast<BYTE*>(out)-8,sizeof number);
+        auto& p=rgbaView(out);
+        if(number>=0 && number<12){
+            std::ofstream frame(csv.parent_path()/("check-"+std::to_string(int(gpuFigures.load()))+"-"+std::to_string(number)+".rgba"),std::ios::binary);
+            for(UINT y=0;y<p.h;y++)frame.write(static_cast<char*>(p.pixels)+size_t(p.pitch)*y,p.w*4);
+        }
+    }
+#endif
     double cost=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
     const auto cycles=threadCycles()-c0;
     std::lock_guard lock(gate);
@@ -404,13 +477,19 @@ void loadBench(){
         else if(key=="proxy" && renderOriginal){proxyEnabled=on;if(!on)queue.invalidate();}
         else if(key=="seed")bench.seed=on;
         else if(key=="recover")bench.recover=on;
+        else if(key=="figures"){
+            if(gpuFigures.exchange(on)!=on)queue.invalidate();
+        }
+#ifdef PREVIEW_PIXEL_CHECK
+        else if(key=="verify")bench.verify=on;
+#endif
     }
 }
 void onState(void*) {
     bool playing=editor->get_edit_state()==EDIT_HANDLE::EDIT_STATE_PLAY;
     std::lock_guard lock(gate);
-    watching=playing;
     if(playing && !csv.empty())loadBench();
+    watching=playing;
     if(!playing && stats.requests) {
         previous=stats;
         if(!csv.empty()) {
@@ -420,7 +499,7 @@ void onState(void*) {
             if(fresh)f<<"direct,requests,scaled,displayed,fps,bytes,ms,sent,presented,missed,failure,box_x,box_y,box_w,box_h,"
                 "zoom,ready,stored_w,stored_h,mapped,peak_shared,startup_ms,resizes,centered,proxy,jobs,created,hits,used,"
                 "proxies,proxy_bytes,render_ms,format,seed,recover,seeded,dropped,gpu_ms,gpu_frames,"
-                "tasks,task_ms,task_cpu_ms,read_cpu_ms,render_tid\n";
+                "tasks,task_ms,task_cpu_ms,read_cpu_ms,render_tid,figures,draws,shader_draws\n";
             f<<direct.load()<<','<<stats.requests<<','<<stats.scaled<<','<<stats.displayed<<','<<stats.fps()
              <<','<<stats.bytes<<','<<stats.ms<<','<<stats.sent<<','<<stats.presented<<','<<stats.missed<<','<<failure
              <<','<<last.box.x<<','<<last.box.y<<','<<last.box.w<<','<<last.box.h<<','<<last.zoom<<','<<ready
@@ -430,10 +509,12 @@ void onState(void*) {
              <<','<<queue.proxyBytes<<','<<stats.renderMs<<','<<stats.format<<','<<bench.seed
              <<','<<bench.recover<<','<<stats.seeded<<','<<stats.dropped<<','<<stats.gpuMs<<','<<stats.gpuFrames
              <<','<<stats.tasks<<','<<stats.taskMs<<','<<(tscHz?stats.taskCycles*1000/tscHz:0)
-             <<','<<(tscHz?stats.readCycles*1000/tscHz:0)<<','<<stats.renderThread<<'\n';
+             <<','<<(tscHz?stats.readCycles*1000/tscHz:0)<<','<<stats.renderThread
+             <<','<<gpuFigures.load()<<','<<stats.draws<<','<<stats.shaderDraws<<'\n';
         }
     }
     if(!playing){
+        painter={};
         if(failed || !direct || !proxyEnabled)queue.invalidate();
         gpuClock.reset();
         screen.close();color.reset();queue.finish();rendering={};ready=failed=layoutKnown=preload=false;failure=0;stats={};
@@ -476,6 +557,11 @@ bool install() try {
        *reinterpret_cast<const uint8_t* const*>(base+0x4beb20)!=base+0x29a590)proxyUsable=false;
     if(proxyUsable)
         g->add("48 89 5C 24 10 57 48 81 EC C0 00 00 00 48 8B 05 EC 1A 2D 00 48 33 C4 48 89 84 24 B0 00 00 00 48 8B D9 8B 49",renderTask,renderOriginal);
+    bool compatible=true;
+    for(auto r:{0x29ce30,0x29b930,0x29bad0,0x29b9ca,0x29bba5,0x29bbe2,0x29bf1a,0x29c024,0x1f4850,0x2eb4c4})
+        if(memcmp(disk->at(r),base+r,32))compatible=false;
+    if(compatible)
+        g->add("48 8B C4 55 53 56 57 41 54 41 55 41 56 41 57 48 8D 68 88 48 81 EC 38 01 00 00 C5 F8 29 70 A8 C5 F8 29 78 98 C5 78 29 40 88 C5 78 29 88 78 FF FF FF C5 78 29 90 68",drawFigure,drawOriginal);
     g->enable();
     hooks=g.release();
     return true;
@@ -495,6 +581,19 @@ void displayMode(HWND w,HINSTANCE){
         direct=choice==IDYES;
         if(!direct)clearProxies(nullptr);
     }
+}
+void figureMode(HWND w,HINSTANCE){
+    if(!hooks || !drawOriginal || editor->get_edit_state()!=EDIT_HANDLE::EDIT_STATE_EDIT){
+        MessageBoxW(w,L"対象外のバージョンか、再生・出力中です。",L"PreviewDirect",MB_OK);return;
+    }
+    Counts c;
+    {std::lock_guard lock(gate);c=previous;}
+    wchar_t text[512]{};
+    swprintf_s(text,L"図形の GPU 描画　%s\n前回の対象図形　シェーダー %u 回　Direct2D %u 回\n\n映像表示で Direct3D 11 を選んでください。\n再生中は塗りつぶした図形を毎回 GPU で描画します。\n輪郭の色や滑らかさが標準描画と異なることがあります。\n停止中の編集画面と書き出しには適用しません。\n\n図形の GPU 描画を使いますか？",
+        gpuFigures?L"有効":L"無効",c.shaderDraws,c.draws);
+    int choice=MessageBoxW(w,text,L"PreviewDirect",MB_YESNOCANCEL|MB_ICONQUESTION|(gpuFigures?MB_DEFBUTTON1:MB_DEFBUTTON2));
+    if((choice==IDYES || choice==IDNO) && gpuFigures.exchange(choice==IDYES)!=(choice==IDYES))
+        clearProxies(nullptr);
 }
 void proxyMode(HWND w,HINSTANCE){
     if(!hooks || !renderOriginal || editor->get_edit_state()!=EDIT_HANDLE::EDIT_STATE_EDIT){
@@ -518,14 +617,15 @@ void proxyMode(HWND w,HINSTANCE){
 }
 EXTERN_C __declspec(dllexport) DWORD RequiredVersion(){return 2012200;}
 EXTERN_C __declspec(dllexport) COMMON_PLUGIN_TABLE* GetCommonPluginTable(){
-    static COMMON_PLUGIN_TABLE info{L"PreviewDirect",L"PreviewDirect 0.5.0 プロキシ編集"};
+    static COMMON_PLUGIN_TABLE info{L"PreviewDirect",L"PreviewDirect 0.6.0 図形の GPU 描画"};
     return &info;
 }
 EXTERN_C __declspec(dllexport) void RegisterPlugin(HOST_APP_TABLE* host){
     editor=host->create_edit_handle();
     if(editor && install())host->register_event_listener(EVENT_TYPE::CHANGE_EDIT_STATE,nullptr,onState);
     host->register_config_menu(L"PreviewDirect 映像表示",displayMode);
-    if(hooks && renderOriginal){
+    host->register_config_menu(L"PreviewDirect 図形の GPU 描画",figureMode);
+    if(hooks && (renderOriginal || drawOriginal)){
         host->register_event_listener(EVENT_TYPE::UPDATE_OBJECT,nullptr,clearProxies);
         host->register_event_listener(EVENT_TYPE::CHANGE_EDIT_SCENE,nullptr,clearProxies);
         host->register_project_load_handler([](PROJECT_FILE*){clearProxies(nullptr);});
@@ -539,5 +639,5 @@ EXTERN_C __declspec(dllexport) void UninitializePlugin(){
         HMODULE pin{};
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,
                            reinterpret_cast<LPCWSTR>(&readFrame),&pin);
-    } else {gpuClock.reset();screen.close();color.reset();queue={};}
+    } else {gpuClock.reset();screen.close();color.reset();queue={};painter={};}
 }
