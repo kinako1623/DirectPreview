@@ -207,6 +207,31 @@ void testFigures(ID3D11Device* dev){
         }
         dc->Unmap(stage.Get(),0);
     }
+    // Split the vertical side into many edges. The 9th row uses another band.
+    for(UINT count:{24u,25u,127u,128u,129u,255u,256u}){
+        Outline split(9,9,color);
+        split.BeginFigure({0,0},D2D1_FIGURE_BEGIN_FILLED);
+        D2D1_POINT_2F corner{9,0};
+        split.AddLines(&corner,1);
+        for(UINT j=1;j<count;++j){
+            D2D1_POINT_2F p{9,9.f*j/(count-1)};
+            split.AddLines(&p,1);
+        }
+        corner={0,9};
+        split.AddLines(&corner,1);
+        split.EndFigure(D2D1_FIGURE_END_CLOSED);
+        assert(SUCCEEDED(split.Close()) && split.data.count==count);
+        assert(painter.paint(dc.Get(),split.data));
+        D3D11_BOX box{0,0,0,9,9,1};
+        dc->CopySubresourceRegion(stage.Get(),0,0,0,0,painter.target.Get(),0,&box);
+        D3D11_MAPPED_SUBRESOURCE m{};
+        assert(SUCCEEDED(dc->Map(stage.Get(),0,D3D11_MAP_READ,0,&m)));
+        for(UINT y=0;y<9;y++)for(UINT x=0;x<9;x++){
+            auto p=reinterpret_cast<const WORD*>(static_cast<BYTE*>(m.pData)+y*m.RowPitch)+4*x;
+            assert(p[0]==0x3c00 && p[3]==0x3c00);
+        }
+        dc->Unmap(stage.Get(),0);
+    }
     assert(painter.capacity==128);
     FigurePainter host;
     assert(host.init(dev,9));

@@ -617,7 +617,7 @@ void proxyMode(HWND w,HINSTANCE){
 }
 EXTERN_C __declspec(dllexport) DWORD RequiredVersion(){return 2012200;}
 EXTERN_C __declspec(dllexport) COMMON_PLUGIN_TABLE* GetCommonPluginTable(){
-    static COMMON_PLUGIN_TABLE info{L"PreviewDirect",L"PreviewDirect 0.6.1 図形の GPU 描画"};
+    static COMMON_PLUGIN_TABLE info{L"PreviewDirect",L"PreviewDirect 0.6.2 図形の GPU 描画"};
     return &info;
 }
 EXTERN_C __declspec(dllexport) void RegisterPlugin(HOST_APP_TABLE* host){

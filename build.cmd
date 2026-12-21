@@ -10,6 +10,7 @@ cd build
 fxc /nologo /T vs_5_0 /E quad /O3 /Fh quad.h /Vn quadCode ..\present.hlsl || exit /b 1
 fxc /nologo /T ps_5_0 /E pixel /O3 /Fh pixel.h /Vn pixelCode ..\present.hlsl || exit /b 1
 fxc /nologo /T cs_5_0 /E paint /O3 /Fh paint.h /Vn paintCode ..\figures.hlsl || exit /b 1
+fxc /nologo /T cs_5_0 /E paintBands /O3 /Fh paintBands.h /Vn bandCode ..\figures.hlsl || exit /b 1
 set "CL=/nologo /std:c++20 /MT /O2 /utf-8 /EHsc /W4 /wd4828 /DNOMINMAX /DUNICODE /D_UNICODE /I. /I"%kit%\include" /I"%AVIUTL2_SDK%""
 cl ..\tests.cpp d3d11.lib user32.lib /Fe:tests.exe || exit /b 1
 .\tests.exe || exit /b 1
@@ -17,3 +18,4 @@ cl /LD ..\plugin.cpp "%kit%\lib\avihook.lib" "%kit%\lib\minhook.x64.lib" user32.
 cl /LD ..\meter.cpp "%kit%\lib\avihook.lib" "%kit%\lib\minhook.x64.lib" user32.lib /link /OUT:PreviewMeter.aux2 || exit /b 1
 copy /y "%kit%\MinHook-LICENSE.txt" . >nul || exit /b 1
 copy /y "%AVIUTL2_SDK%\license.txt" AviUtl2-SDK-LICENSE.txt >nul || exit /b 1
+

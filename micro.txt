@@ -1,0 +1,13 @@
+72 x 70: 2.886 -> 2.893 us; 251 x 249: 4.128 -> 4.145 us; edges 3: mismatch 0/223828 pixels
+72 x 70: 3.106 -> 3.098 us; 251 x 249: 4.691 -> 4.680 us; edges 6: mismatch 0/223828 pixels
+72 x 70: 3.441 -> 3.434 us; 251 x 249: 5.469 -> 5.480 us; edges 10: mismatch 0/223828 pixels
+72 x 70: 5.152 -> 5.142 us; 251 x 249: 8.665 -> 8.672 us; edges 24: mismatch 0/223828 pixels
+72 x 70: 5.227 -> 4.898 us; 251 x 249: 8.869 -> 6.712 us; edges 25: mismatch 0/223828 pixels
+72 x 70: 7.367 -> 5.070 us; 251 x 249: 10.758 -> 7.414 us; edges 32: mismatch 0/223828 pixels
+72 x 70: 8.125 -> 5.679 us; 251 x 249: 15.811 -> 7.364 us; edges 48: mismatch 0/223828 pixels
+72 x 70: 15.185 -> 7.367 us; 251 x 249: 25.010 -> 8.456 us; edges 96: mismatch 0/223828 pixels
+72 x 70: 18.043 -> 7.310 us; 251 x 249: 36.036 -> 8.775 us; edges 127: mismatch 0/223828 pixels
+72 x 70: 19.063 -> 11.766 us; 251 x 249: 39.108 -> 19.053 us; edges 128: mismatch 0/223828 pixels
+72 x 70: 19.230 -> 7.803 us; 251 x 249: 34.663 -> 10.250 us; edges 129: mismatch 0/223828 pixels
+72 x 70: 32.994 -> 10.782 us; 251 x 249: 60.560 -> 11.779 us; edges 255: mismatch 0/223828 pixels
+72 x 70: 35.077 -> 10.782 us; 251 x 249: 63.828 -> 11.760 us; edges 256: mismatch 0/223828 pixels

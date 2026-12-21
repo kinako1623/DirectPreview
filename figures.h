@@ -4,6 +4,7 @@
 #include <wrl/client.h>
 #include <cmath>
 #include "paint.h"
+#include "paintBands.h"
 
 namespace preview {
 struct ShapeData {
@@ -59,16 +60,17 @@ struct FigurePainter {
     Microsoft::WRL::ComPtr<ID3D11Buffer> params;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> target;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> view;
-    Microsoft::WRL::ComPtr<ID3D11ComputeShader> shader;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> shader,bandShader;
     UINT capacity{};
     bool init(ID3D11Device* dev, UINT extent){
         if(device.Get()!=dev){
             *this={};
-            D3D11_BUFFER_DESC cb{sizeof(ShapeData),D3D11_USAGE_DYNAMIC,D3D11_BIND_CONSTANT_BUFFER,D3D11_CPU_ACCESS_WRITE};
+            D3D11_BUFFER_DESC cb{sizeof(ShapeData)+128*sizeof(UINT),D3D11_USAGE_DYNAMIC,D3D11_BIND_CONSTANT_BUFFER,D3D11_CPU_ACCESS_WRITE};
             Microsoft::WRL::ComPtr<ID3D11DeviceContext> dc;
             dev->GetImmediateContext(&dc);
             if(FAILED(dc.As(&immediate)) ||
                FAILED(dev->CreateComputeShader(paintCode,sizeof paintCode,nullptr,&shader)) ||
+               FAILED(dev->CreateComputeShader(bandCode,sizeof bandCode,nullptr,&bandShader)) ||
                FAILED(dev->CreateBuffer(&cb,nullptr,&params)))return false;
             device=dev;
         }
@@ -92,6 +94,27 @@ struct FigurePainter {
         D3D11_MAPPED_SUBRESOURCE m{};
         if(FAILED(context->Map(params.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&m)))return false;
         memcpy(m.pData,&data,offsetof(ShapeData,edges)+data.count*sizeof(ShapeData::Edge));
+        const bool useBands=data.count>24;
+        if(useBands){
+            // One mask per eight rows, with up to 32 consecutive blocks of edges.
+            UINT masks[128];
+            const UINT bands=(data.height+7)/8;
+            memset(masks,0,bands*sizeof(UINT));
+            const UINT step=data.count<=128?4:8;
+            UINT bit=1;
+            for(UINT i=0;i<data.count;i+=step,bit<<=1){
+                float lo=float(data.height),hi=0;
+                for(UINT j=i;j<std::min(i+step,data.count);++j){
+                    const auto& e=data.edges[j];
+                    lo=std::min(lo,std::min(e.y,e.endY));
+                    hi=std::max(hi,std::max(e.y,e.endY));
+                }
+                const UINT begin=UINT(std::max(lo,0.f))/8;
+                const UINT end=std::min(UINT(std::min(hi,float(data.height)))/8+1,bands);
+                for(UINT b=begin;b<end;++b)masks[b]|=bit;
+            }
+            memcpy(static_cast<BYTE*>(m.pData)+sizeof(ShapeData),masks,bands*sizeof(UINT));
+        }
         context->Unmap(params.Get(),0);
         // The private resources cannot alias host inputs. Restore the three bindings we change.
         Microsoft::WRL::ComPtr<ID3D11ComputeShader> oldShader;
@@ -102,10 +125,11 @@ struct FigurePainter {
         context->CSGetShader(&oldShader,classes,&n);
         immediate->CSGetConstantBuffers1(0,1,&oldBuffer,&first,&count);
         context->CSGetUnorderedAccessViews(0,1,&oldView);
-        context->CSSetShader(shader.Get(),nullptr,0);
+        context->CSSetShader(useBands?bandShader.Get():shader.Get(),nullptr,0);
         context->CSSetConstantBuffers(0,1,params.GetAddressOf());
         context->CSSetUnorderedAccessViews(0,1,view.GetAddressOf(),nullptr);
-        context->Dispatch((data.width+7)/8,(data.height+7)/8,1);
+        if(useBands)context->Dispatch((data.width+31)/32,(data.height+1)/2,1);
+        else context->Dispatch((data.width+7)/8,(data.height+7)/8,1);
         context->CSSetUnorderedAccessViews(0,1,oldView.GetAddressOf(),nullptr);
         if(oldBuffer)immediate->CSSetConstantBuffers1(0,1,oldBuffer.GetAddressOf(),&first,&count);
         else context->CSSetConstantBuffers(0,1,oldBuffer.GetAddressOf());
@@ -115,3 +139,5 @@ struct FigurePainter {
     }
 };
 }
+
+
