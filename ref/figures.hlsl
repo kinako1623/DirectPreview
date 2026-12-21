@@ -1,8 +1,8 @@
 cbuffer Shape : register(b0) {
     float4 color;
     uint width, height, count, unused;
-    float4 edges[256];
-    uint4 bands[32];
+    // Band masks follow the active edges, packed four per constant.
+    float4 edges[256+32];
 };
 RWTexture2D<float4> target : register(u0);
 
@@ -18,7 +18,7 @@ float integrate(uint2 id, uint start, uint end, float area) {
         float span = max(right-left, 1e-6);
         float a = saturate(left), b = saturate(right);
         float coverage = (a==b) ? 1-a : (max(-left,0.0) + (b-a)*(1-0.5*(a+b))) / span;
-        area += coverage * (y1-y0) * sign(edge.z-edge.y);
+        area += coverage * (y1-y0) * (edge.z>edge.y ? 1.0 : -1.0);
     }
     return area;
 }
@@ -34,9 +34,11 @@ void paint(uint3 id : SV_DispatchThreadID) {
 [numthreads(32,2,1)]
 void paintBands(uint3 id : SV_DispatchThreadID) {
     if (id.x >= width || id.y >= height) return;
-    uint band = id.y / 8;
-    uint bits = bands[band/4][band%4];
-    uint blockSize = count <= 128 ? 4 : 8;
+    uint band = id.y >> (height<=256 ? 1 : height<=512 ? 2 : 3);
+    uint4 flags = asuint(edges[count+band/4]);
+    uint2 pair = (band&2) ? flags.zw : flags.xy;
+    uint bits = (band&1) ? pair.y : pair.x;
+    uint blockSize = (count+31)/32;
     float area = 0;
     // Traverse the original edge order to keep the floating-point sum identical.
     [loop] while (bits) {
@@ -47,5 +49,8 @@ void paintBands(uint3 id : SV_DispatchThreadID) {
     float alpha = saturate(abs(area)) * color.a;
     target[id.xy] = float4(color.rgb * alpha, alpha);
 }
+
+
+
 
 

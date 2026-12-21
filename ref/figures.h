@@ -62,10 +62,17 @@ struct FigurePainter {
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> view;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> shader,bandShader;
     UINT capacity{};
+    static constexpr UINT streamBytes=65536;
+    bool streaming{};
+    UINT nextOffset{};
     bool init(ID3D11Device* dev, UINT extent){
         if(device.Get()!=dev){
             *this={};
             D3D11_BUFFER_DESC cb{sizeof(ShapeData)+128*sizeof(UINT),D3D11_USAGE_DYNAMIC,D3D11_BIND_CONSTANT_BUFFER,D3D11_CPU_ACCESS_WRITE};
+            D3D11_FEATURE_DATA_D3D11_OPTIONS opts{};
+            streaming=SUCCEEDED(dev->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS,&opts,sizeof opts)) &&
+                opts.ConstantBufferOffsetting && opts.MapNoOverwriteOnDynamicConstantBuffer;
+            if(streaming)cb.ByteWidth=streamBytes;
             Microsoft::WRL::ComPtr<ID3D11DeviceContext> dc;
             dev->GetImmediateContext(&dc);
             if(FAILED(dc.As(&immediate)) ||
@@ -91,16 +98,21 @@ struct FigurePainter {
         Microsoft::WRL::ComPtr<ID3D11Device> dev;
         context->GetDevice(&dev);
         if(!init(dev.Get(),std::max(data.width,data.height)) || context->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE)return false;
-        D3D11_MAPPED_SUBRESOURCE m{};
-        if(FAILED(context->Map(params.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&m)))return false;
-        memcpy(m.pData,&data,offsetof(ShapeData,edges)+data.count*sizeof(ShapeData::Edge));
         const bool useBands=data.count>24;
+        const UINT shift=data.height<=256?1:data.height<=512?2:3;
+        const UINT bands=useBands?((data.height-1)>>shift)+1:0;
+        const UINT bytes=UINT(offsetof(ShapeData,edges)+data.count*sizeof(ShapeData::Edge));
+        const UINT aligned=(bytes+bands*4+255)&~255u;
+        const UINT offset=streaming && nextOffset+aligned<=streamBytes ? nextOffset : 0;
+        D3D11_MAPPED_SUBRESOURCE m{};
+        if(FAILED(context->Map(params.Get(),0,offset?D3D11_MAP_WRITE_NO_OVERWRITE:D3D11_MAP_WRITE_DISCARD,0,&m)))return false;
+        auto dst=static_cast<BYTE*>(m.pData)+offset;
+        memcpy(dst,&data,bytes);
         if(useBands){
-            // One mask per eight rows, with up to 32 consecutive blocks of edges.
+            // One mask per 2, 4 or 8 rows, with up to 32 consecutive blocks of edges.
             UINT masks[128];
-            const UINT bands=(data.height+7)/8;
             memset(masks,0,bands*sizeof(UINT));
-            const UINT step=data.count<=128?4:8;
+            const UINT step=(data.count+31)/32;
             UINT bit=1;
             for(UINT i=0;i<data.count;i+=step,bit<<=1){
                 float lo=float(data.height),hi=0;
@@ -109,13 +121,14 @@ struct FigurePainter {
                     lo=std::min(lo,std::min(e.y,e.endY));
                     hi=std::max(hi,std::max(e.y,e.endY));
                 }
-                const UINT begin=UINT(std::max(lo,0.f))/8;
-                const UINT end=std::min(UINT(std::min(hi,float(data.height)))/8+1,bands);
+                const UINT begin=UINT(std::max(lo,0.f))>>shift;
+                const UINT end=std::min((UINT(std::min(hi,float(data.height)))>>shift)+1,bands);
                 for(UINT b=begin;b<end;++b)masks[b]|=bit;
             }
-            memcpy(static_cast<BYTE*>(m.pData)+sizeof(ShapeData),masks,bands*sizeof(UINT));
+            memcpy(dst+bytes,masks,bands*sizeof(UINT));
         }
         context->Unmap(params.Get(),0);
+        nextOffset=offset+aligned;
         // The private resources cannot alias host inputs. Restore the three bindings we change.
         Microsoft::WRL::ComPtr<ID3D11ComputeShader> oldShader;
         Microsoft::WRL::ComPtr<ID3D11Buffer> oldBuffer;
@@ -126,7 +139,10 @@ struct FigurePainter {
         immediate->CSGetConstantBuffers1(0,1,&oldBuffer,&first,&count);
         context->CSGetUnorderedAccessViews(0,1,&oldView);
         context->CSSetShader(useBands?bandShader.Get():shader.Get(),nullptr,0);
-        context->CSSetConstantBuffers(0,1,params.GetAddressOf());
+        if(streaming){
+            const UINT from=offset/16,length=aligned/16;
+            immediate->CSSetConstantBuffers1(0,1,params.GetAddressOf(),&from,&length);
+        }else context->CSSetConstantBuffers(0,1,params.GetAddressOf());
         context->CSSetUnorderedAccessViews(0,1,view.GetAddressOf(),nullptr);
         if(useBands)context->Dispatch((data.width+31)/32,(data.height+1)/2,1);
         else context->Dispatch((data.width+7)/8,(data.height+7)/8,1);
@@ -139,5 +155,8 @@ struct FigurePainter {
     }
 };
 }
+
+
+
 
 

@@ -1,0 +1,52 @@
+constant buffer streaming: yes
+72 x 70: 2.837 -> 2.849 us; 251 x 249: 4.092 -> 4.098 us; edges 3: mismatch 0/436756 pixels
+edges 6: mismatch 0/436756 pixels
+72 x 70: 3.396 -> 3.406 us; 251 x 249: 5.471 -> 5.476 us; edges 10: mismatch 0/436756 pixels
+edges 24: mismatch 0/436756 pixels
+72 x 70: 3.949 -> 3.961 us; 251 x 249: 5.902 -> 5.869 us; edges 25: mismatch 0/436756 pixels
+edges 32: mismatch 0/436756 pixels
+edges 33: mismatch 0/436756 pixels
+72 x 70: 4.637 -> 4.686 us; 251 x 249: 6.937 -> 6.314 us; edges 48: mismatch 0/436756 pixels
+edges 64: mismatch 0/436756 pixels
+edges 65: mismatch 0/436756 pixels
+72 x 70: 6.055 -> 5.588 us; 251 x 249: 8.059 -> 6.947 us; edges 96: mismatch 0/2451096 pixels
+edges 97: mismatch 0/436756 pixels
+72 x 70: 7.609 -> 7.462 us; 251 x 249: 18.307 -> 11.066 us; edges 127: mismatch 0/436756 pixels
+72 x 70: 15.397 -> 14.303 us; 251 x 249: 20.134 -> 24.451 us; edges 128: mismatch 0/436756 pixels
+72 x 70: 6.409 -> 5.894 us; 251 x 249: 10.327 -> 7.600 us; edges 129: mismatch 0/436756 pixels
+edges 160: mismatch 0/2451096 pixels
+edges 161: mismatch 0/436756 pixels
+edges 192: mismatch 0/2451096 pixels
+edges 193: mismatch 0/436756 pixels
+edges 224: mismatch 0/436756 pixels
+edges 225: mismatch 0/436756 pixels
+edges 255: mismatch 0/436756 pixels
+72 x 70: 7.659 -> 9.311 us; 251 x 249: 17.692 -> 13.259 us; edges 256: mismatch 0/1407634 pixels
+Within original limit: 10185638 pixels. Compared against all edges beyond limit: 6873648 pixels.
+All 17059286 pixels matched, 19 wraps observed in pixel checks.
+constant buffer streaming: no
+edges 3: mismatch 0/436756 pixels
+edges 6: mismatch 0/436756 pixels
+edges 10: mismatch 0/436756 pixels
+edges 24: mismatch 0/436756 pixels
+edges 25: mismatch 0/436756 pixels
+edges 32: mismatch 0/436756 pixels
+edges 33: mismatch 0/436756 pixels
+edges 48: mismatch 0/436756 pixels
+edges 64: mismatch 0/436756 pixels
+edges 65: mismatch 0/436756 pixels
+edges 96: mismatch 0/2451096 pixels
+edges 97: mismatch 0/436756 pixels
+edges 127: mismatch 0/436756 pixels
+edges 128: mismatch 0/436756 pixels
+edges 129: mismatch 0/436756 pixels
+edges 160: mismatch 0/2451096 pixels
+edges 161: mismatch 0/436756 pixels
+edges 192: mismatch 0/2451096 pixels
+edges 193: mismatch 0/436756 pixels
+edges 224: mismatch 0/436756 pixels
+edges 225: mismatch 0/436756 pixels
+edges 255: mismatch 0/436756 pixels
+edges 256: mismatch 0/1407634 pixels
+Within original limit: 10185638 pixels. Compared against all edges beyond limit: 6873648 pixels.
+All 17059286 pixels matched, 0 wraps observed in pixel checks.

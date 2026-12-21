@@ -179,6 +179,57 @@ void testOddFootprint(ID3D11Device* dev){
     q.screen->Unmap(stage.Get(),0);
     puts("PASS: non-integer footprint matches the exact area average");
 }
+void testVisibility(){
+    Matrix world{},projection{};
+    for(unsigned i=0;i<4;++i)world.m[i][i]=1;
+    projection.m[0][0]=1.f/960;projection.m[1][1]=-1.f/540;
+    projection.m[3][3]=1;projection.m[2][3]=1.f/1024;
+    Crop crop{};
+    auto check=[&](float x,float y,float z,bool flipX=false,bool flipY=false){
+        world.m[3][0]=x;world.m[3][1]=y;world.m[3][2]=z;
+        return visiblePart(world,projection,200,100,flipX,flipY,crop);
+    };
+    assert(check(0,0,0)==Visibility::full);
+    assert(check(-1080,0,0)==Visibility::outside && check(0,-600,0)==Visibility::outside);
+    assert(check(1061,0,0)!=Visibility::outside);
+    assert(check(960,540,0)==Visibility::partial && crop.left==0 && crop.top==0 &&
+           crop.right>=103 && crop.right<=105 && crop.bottom>=53 && crop.bottom<=55);
+    assert(check(960,540,0,true,true)==Visibility::partial && crop.right==200 &&
+           crop.bottom==100 && crop.left<=97 && crop.left>=95 && crop.top<=47 && crop.top>=45);
+    assert(check(0,0,-2000)==Visibility::outside && check(1200,0,1024)==Visibility::full);
+    projection.m[3][0]=-2000.f/960;
+    assert(check(0,0,0)==Visibility::outside && check(2000,0,0)==Visibility::full);
+    projection.m[3][0]=0;
+    world.m[0][2]=1;world.m[0][0]=0;
+    assert(check(0,0,-1024)==Visibility::partial && crop.left>90 && crop.right==200);
+    assert(check(NAN,0,0)==Visibility::full);
+    // Independently project sample points across tilted quads, including
+    // those with vertices on opposite sides of the camera.
+    unsigned visible=0,partial=0,outside=0;
+    for(int i=0;i<280;++i){
+        const float a=i*.37f,b=i*.8f;
+        world.m[0][0]=std::cos(a)*std::cos(b);world.m[0][1]=std::sin(a)*std::cos(b);
+        world.m[0][2]=std::sin(b);
+        world.m[1][0]=-std::sin(a);world.m[1][1]=std::cos(a);
+        bool fx=i&1,fy=i&2;
+        float xc=float((i*113)%2500-1250),yc=float((i*137)%1400-700),zc=float((i*59)%1900-1100);
+        auto result=check(xc,yc,zc,fx,fy);
+        partial+=result==Visibility::partial;outside+=result==Visibility::outside;
+        for(int v=0;v<100;v+=2)for(int u=0;u<200;u+=3){
+            auto x=(u+.5-100)*(fx?-1:1),y=(v+.5-50)*(fy?-1:1);
+            auto w=1+(zc+x*world.m[0][2])/1024;
+            if(w<=0 || std::abs((xc+x*world.m[0][0]+y*world.m[1][0])/w)>960 ||
+                       std::abs((yc+x*world.m[0][1]+y*world.m[1][1])/w)>540)continue;
+            ++visible;
+            assert(result!=Visibility::outside);
+            if(result==Visibility::full)continue;
+            assert(UINT(u)>=crop.left && UINT(u)<crop.right && UINT(v)>=crop.top && UINT(v)<crop.bottom);
+            for(auto plane:crop.planes)assert(plane.at(u+.5,v+.5)>=0);
+        }
+    }
+    assert(visible && partial && outside);
+    puts("PASS: screen edges, camera pan, flipped axes, eye-plane crossing and perspective samples");
+}
 void testFigures(ID3D11Device* dev){
     FigurePainter painter;
     ComPtr<ID3D11DeviceContext> dc;
@@ -193,17 +244,26 @@ void testFigures(ID3D11Device* dev){
     ComPtr<ID3D11Texture2D> stage;
     D3D11_TEXTURE2D_DESC d{9,9,1,1,DXGI_FORMAT_R16G16B16A16_FLOAT,{1,0},D3D11_USAGE_STAGING,0,D3D11_CPU_ACCESS_READ};
     assert(SUCCEEDED(dev->CreateTexture2D(&d,nullptr,&stage)));
-    for(int i=0;i<2;i++){
-        polygon.data.color[0]=float(1-i);
-        assert(painter.paint(dc.Get(),polygon.data));
+    for(int i=0;i<4;i++){
+        polygon.data.color[0]=float(1-(i&1));
+        ComPtr<ID3D11Texture2D> external;
+        if(i>=2){
+            auto output=d;
+            output.Usage=D3D11_USAGE_DEFAULT;
+            output.CPUAccessFlags=0;
+            output.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_RENDER_TARGET;
+            if(i==2)output.BindFlags|=D3D11_BIND_UNORDERED_ACCESS;
+            assert(SUCCEEDED(dev->CreateTexture2D(&output,nullptr,&external)));
+            assert(painter.paint(dc.Get(),polygon.data,[&]{return external.Get();}));
+        }else assert(painter.paint(dc.Get(),polygon.data));
         D3D11_BOX box{0,0,0,9,9,1};
-        dc->CopySubresourceRegion(stage.Get(),0,0,0,0,painter.target.Get(),0,&box);
+        dc->CopySubresourceRegion(stage.Get(),0,0,0,0,external?external.Get():painter.target.Get(),0,&box);
         D3D11_MAPPED_SUBRESOURCE m{};
         assert(SUCCEEDED(dc->Map(stage.Get(),0,D3D11_MAP_READ,0,&m)));
         for(UINT y=0;y<9;y++)for(UINT x=0;x<9;x++){
             auto p=reinterpret_cast<const WORD*>(static_cast<BYTE*>(m.pData)+y*m.RowPitch)+4*x;
             WORD alpha=x+y<7?0x3c00:x+y==7?0x3800:0;
-            assert(p[3]==alpha && p[0]==(i?0:alpha) && !p[1] && !p[2]);
+            assert(p[3]==alpha && p[0]==((i&1)?0:alpha) && !p[1] && !p[2]);
         }
         dc->Unmap(stage.Get(),0);
     }
@@ -231,6 +291,24 @@ void testFigures(ID3D11Device* dev){
             assert(p[0]==0x3c00 && p[3]==0x3c00);
         }
         dc->Unmap(stage.Get(),0);
+        // Partial dispatch must preserve source coordinates and erase the previous fill.
+        Crop clip{2,1,7,6,{{1,-1,0,0}}};
+        const bool canStream=painter.streaming;
+        for(int fallback=0;fallback<2;++fallback){
+            painter.streaming=painter.streaming && !fallback;
+            assert(painter.paint(dc.Get(),split.data,[]()->ID3D11Texture2D*{return nullptr;},&clip));
+            dc->CopySubresourceRegion(stage.Get(),0,0,0,0,painter.target.Get(),0,&box);
+            assert(SUCCEEDED(dc->Map(stage.Get(),0,D3D11_MAP_READ,0,&m)));
+            for(UINT y=0;y<9;y++)for(UINT x=0;x<9;x++){
+                auto p=reinterpret_cast<const WORD*>(static_cast<BYTE*>(m.pData)+y*m.RowPitch)+4*x;
+                bool inside=x>=2 && x<7 && y>=1 && y<6 && x>=y;
+                assert(p[0]==(inside?0x3c00:0) && p[3]==p[0]);
+            }
+            dc->Unmap(stage.Get(),0);
+        }
+        painter.streaming=canStream;
+        clip.right=10;
+        assert(!painter.paint(dc.Get(),split.data,[]()->ID3D11Texture2D*{return nullptr;},&clip));
     }
     assert(painter.capacity==128);
     FigurePainter host;
@@ -254,9 +332,21 @@ void testFigures(ID3D11Device* dev){
     assert(FAILED(polygon.Close()));
     polygon.data.width=1025;
     assert(!painter.paint(dc.Get(),polygon.data));
+    Outline dense(1024,1024,color);
+    dense.BeginFigure({0,0},D2D1_FIGURE_BEGIN_FILLED);
+    for(UINT i=1;i<256;i++){
+        D2D1_POINT_2F p{float(i)*4,(i&1)?1024.f:0.f};
+        dense.AddLines(&p,1);
+    }
+    dense.EndFigure(D2D1_FIGURE_END_CLOSED);
+    bool allocated=false;
+    assert(SUCCEEDED(dense.Close()) && !painter.paint(dc.Get(),dense.data,[&]()->ID3D11Texture2D*{allocated=true;return nullptr;}));
+    assert(!allocated);
+    puts("PASS: direct UAV, copy fallback and excessive work rejected before output allocation");
     puts("PASS: GPU coverage, fresh color, adaptive target, CS state restoration and fallback");
 }
 int main(){
+    testVisibility();
     ComPtr<ID3D11Device> dev;
     assert(SUCCEEDED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&dev,nullptr,nullptr)));
     testQueue(dev.Get());

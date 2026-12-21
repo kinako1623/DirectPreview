@@ -36,6 +36,21 @@ template<class P,class D> double measure(P& p,D& data,int n){
     assert(!freq.Disjoint);
     return double(t1-t0)*1e6/freq.Frequency/n;
 }
+// Above the former budget, use the original unculled shader as an independent
+// reference for the coverage math. These were Direct2D draws in the host.
+void allEdges(reference::preview::FigurePainter& p,const reference::preview::ShapeData& data){
+    assert(p.init(dev.Get(),std::max(data.width,data.height)));
+    D3D11_MAPPED_SUBRESOURCE map{};
+    assert(SUCCEEDED(dc->Map(p.params.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&map)));
+    memcpy(map.pData,&data,offsetof(reference::preview::ShapeData,edges)+sizeof(data.edges[0])*data.count);
+    dc->Unmap(p.params.Get(),0);
+    p.nextOffset=0;
+    dc->CSSetConstantBuffers(0,1,p.params.GetAddressOf());
+    dc->CSSetShader(p.shader.Get(),nullptr,0);
+    dc->CSSetUnorderedAccessViews(0,1,p.view.GetAddressOf(),nullptr);
+    dc->Dispatch((data.width+7)/8,(data.height+7)/8,1);
+    dc->ClearState();
+}
 int main(int argc,char**){
     assert(SUCCEEDED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&dev,nullptr,&dc)));
     reference::preview::FigurePainter old;
@@ -44,12 +59,14 @@ int main(int argc,char**){
     if(argc>1)now.streaming=false;
     printf("constant buffer streaming: %s\n",now.streaming?"yes":"no");
     UINT wraps=0;
-    size_t checked=0;
+    size_t checked=0,extended=0;
     for(int n:{3,6,10,24,25,32,33,48,64,65,96,97,127,128,129,160,161,192,193,224,225,255,256}){
         double oldTime=0,newTime=0;
         size_t mismatch=0,total=0;
-        for(UINT size:{9,32,57,62,63,64,65,72,83,88,127,203,251,255,256,257,511,512,513,1023,1024}){
-            UINT w=size>=255?64:size,h=size>=255?size:size-2;
+        for(UINT size:{9,32,57,62,63,64,65,72,83,88,127,203,251,255,256,257,511,512,513,1023,1024,375,492,768,1022}){
+            bool large=size==375 || size==492 || size==768 || size==1022;
+            if(large && !(n==96 || n==160 || n==192 || n==256))continue;
+            UINT w=large?size:size>=255?64:size,h=large?size-1:size>=255?size:size-2;
             float color[]={0.071f,0.6512f,0.99f,0.871f};
             reference::preview::Outline a(w,h,color);
             preview::Outline b(w,h,color);
@@ -62,7 +79,16 @@ int main(int argc,char**){
             for(int i=1;i<n;i++){auto p=point(i);a.AddLines(&p,1);b.AddLines(&p,1);}
             a.EndFigure(D2D1_FIGURE_END_CLOSED);b.EndFigure(D2D1_FIGURE_END_CLOSED);
             auto before=now.nextOffset;
-            assert(old.paint(dc.Get(),a.data));assert(now.paint(dc.Get(),b.data));
+            if(!old.paint(dc.Get(),a.data)){
+                assert(large && w*h*a.data.count>16u*1024*1024);
+                allEdges(old,a.data);
+                extended+=w*h;
+            }
+            if(!now.paint(dc.Get(),b.data)){
+                assert(large && w>768);
+                extended-=w*h;
+                continue;
+            }
             if(now.streaming){
                 assert(now.nextOffset<=now.streamBytes && now.nextOffset%256==0);
                 wraps+=now.nextOffset<before;
@@ -97,6 +123,7 @@ int main(int argc,char**){
         checked+=total;
     }
     assert(!now.streaming || wraps);
+    printf("Within original limit: %zu pixels. Compared against all edges beyond limit: %zu pixels.\n",checked-extended,extended);
     printf("All %zu pixels matched, %u wraps observed in pixel checks.\n",checked,wraps);
 }
 

@@ -29,6 +29,9 @@ std::atomic<bool> direct{true};
 // Off by default: replayed frames can hide changes the host can't report, such as scripts and external files.
 std::atomic<bool> proxyEnabled{false};
 std::mutex gate;
+// Submitting a figure uses the host context. Presentation uses a separate
+// device and must not wait for a figure to get a texture from the host.
+std::mutex figureGate;
 preview::Queue queue;
 preview::Screen screen;
 bool ready=false,failed=false,layoutKnown=false,preload=false,remembered=false;
@@ -65,7 +68,8 @@ struct Counts {
     uint64_t requests=0,scaled=0,displayed=0,bytes=0;
     UINT storedW=0,storedH=0,resizes=0,centered=0;
     UINT jobs=0,hits=0,used=0,created=0;
-    UINT draws=0,shaderDraws=0;
+    UINT draws=0,shaderDraws=0,culled=0,clipped=0,cameraCulled=0,cameraClipped=0;
+    uint64_t skippedPixels=0;
     double renderMs=0;
     UINT format=0;
     uint64_t seeded=0,dropped=0,gpuFrames=0;
@@ -123,16 +127,134 @@ struct FigureBuffer {
 static_assert(offsetof(Figure,kind)==0x48 && offsetof(FigureBuffer,texture)==0x38 && sizeof(FigureBuffer)==0x88);
 using DrawFigure=FigureBuffer**(*)(Figure*,FigureBuffer**,void*,UINT,UINT,const float*,float,BYTE,UINT);
 DrawFigure drawOriginal{};
+// A draw has no transform of its own. Keep the input context only within
+// this one synchronous loader call, including when scenes are nested.
+using LoadFigure=FigureBuffer**(*)(void*,FigureBuffer**,void*);
+LoadFigure loadOriginal{};
+template<class T>T field(const void* p,size_t pos=0){
+    T value;memcpy(&value,static_cast<const BYTE*>(p)+pos,sizeof(T));return value;
+}
+struct FigureInput { void* effect; FigureBuffer** out; void* ctx; bool keepNative; };
+thread_local FigureInput input{};
+FigureBuffer** loadFigure(void* self,FigureBuffer** out,void* ctx){
+    struct Restore { FigureInput prev; ~Restore(){input=prev;} } restore{input};
+    input={};
+    if(_ReturnAddress()==base+0x294b6e && ctx){
+        // The play event can arrive while the host is already drawing the
+        // first frame. Finish an in-progress native pass in the same mode.
+        struct Pass {
+            void* scene; UINT frame; uint64_t renderingId;
+            bool operator==(const Pass&) const =default;
+        };
+        thread_local Pass native{};
+        Pass pass{field<void*>(ctx),field<UINT>(ctx,0xc),field<uint64_t>(ctx,0x30)};
+        if(!watching)native=pass;
+        input={self,out,ctx,pass==native};
+    }
+    return loadOriginal(self,out,ctx);
+}
+// Never evaluate expressions, scripts or random movement a second time.
+bool plainNumber(const BYTE* item){
+    auto motion=field<const BYTE*>(item,0x68);
+    if(!motion || (field<UINT>(item,0xc0)&8))return false;
+    auto vt=field<const BYTE*>(motion);
+    return vt==base+0x4a3a00 || vt==base+0x4a3a70 || vt==base+0x4a45d8;
+}
+preview::Visibility figureVisibility(void* scene,UINT w,UINT h,preview::Crop& crop,bool& camera){
+    constexpr auto full=preview::Visibility::full;
+    auto ctx=input.ctx;
+    if(!ctx || field<void*>(ctx)!=scene || !input.effect || field<void*>(input.effect)!=base+0x4a9f68)return full;
+    // Only a single layer with a standard output and a known target.
+    // A group, a deformation, a secondary pass or a light may need pixels
+    // that are outside the view at the time the source is drawn.
+    auto obj=field<BYTE*>(ctx,0x40), targets=field<BYTE*>(ctx,0x70), target=field<BYTE*>(ctx,0xd0);
+    if(!obj || !targets || !target || field<UINT>(target,8)-1>=16384 || field<UINT>(target,12)-1>=16384 ||
+       field<UINT>(ctx,0x16c) || field<WORD>(ctx,0x172) || field<UINT>(ctx,0x174) ||
+       field<BYTE>(ctx,0x38) || field<UINT>(ctx,0xc0) || field<UINT>(ctx,0xc8) ||
+       field<void*>(target,0x98)!=field<void*>(target,0xa0) ||
+       field<void*>(target,0xb0)!=field<void*>(target,0xb8))return full;
+    for(UINT pos:{0xe8u,0xf8u,0x108u,0x118u,0x128u,0x138u,0x148u,0x150u})
+        if(field<void*>(ctx,pos))return full;
+    auto first=field<BYTE*>(targets);
+    if(!first || field<BYTE*>(targets,8)!=first+16 || field<void*>(first)!=obj)return full;
+    if(auto cam=field<BYTE*>(ctx,0xd8)){
+        auto effects=field<BYTE*>(cam,0x18);
+        if(!effects || effects==field<BYTE*>(cam,0x20))return full;
+        auto effect=field<BYTE*>(effects);
+        if(!effect || field<void*>(effect)!=base+0x4a5e08 || field<float>(effect,0x17a0)!=0)return full;
+        camera=true;
+    }
+    auto begin=field<BYTE*>(obj,0x18),end=field<BYTE*>(obj,0x20);
+    auto bytes=uintptr_t(end)-uintptr_t(begin);
+    if(!begin || bytes<32 || bytes>16*256 || bytes%16 || field<void*>(begin)!=input.effect)return full;
+    auto output=field<BYTE*>(begin,16);
+    if(!output || field<void*>(output)!=base+0x4a6390 || field<int>(output,0x1108))return full;
+    bool flipX=false,flipY=false;
+    for(auto p=begin+32;p!=end;p+=16){
+        auto effect=field<BYTE*>(p);
+        if(!effect)return full;
+        if(field<BYTE>(effect,0x5a))continue;
+        auto vt=field<void*>(effect);
+        if(vt==base+0x4a46b8){
+            flipX^=field<BYTE>(effect,0xe8)!=0;
+            flipY^=field<BYTE>(effect,0xa8)!=0;
+        }else if(vt==base+0x4a8278){
+            for(UINT pos:{0x78u,0x1b0u,0x2e8u,0x420u,0x558u,0x690u})
+                if(!plainNumber(effect+pos))return full;
+        }else return full;
+    }
+    for(UINT pos:{0x120u,0x258u,0x390u,0x920u,0xa58u,0xb90u,0x520u,0x658u,0x790u,0xd20u,0xe58u,0xf90u})
+        if(!plainNumber(output+pos))return full;
+    // Reuse the host's evaluated camera, pivot and perspective for this frame.
+    alignas(32) BYTE view[192]{};
+    alignas(32) preview::Matrix world{},projection{};
+    using Output=void*(*)(void*,void*,void*,void*);
+    using MakeMatrix=void*(*)(void*,preview::Matrix*);
+    reinterpret_cast<Output>(base+0x139ea0)(output,view,ctx,nullptr);
+    auto release=reinterpret_cast<void(*)(void*)>(base+0x12d920);
+    // In the common 2D case, accept a fully visible rectangle without
+    // constructing either matrix. Only the full projection may reject it.
+    if(!camera && field<float>(view,8)==0 && field<float>(view,12)==0 &&
+       field<float>(view,16)==0 && field<float>(view,20)==0 &&
+       field<float>(view,36)==0 && field<float>(view,40)==0 && field<float>(view,44)==0 &&
+       2*std::abs(field<float>(view))+w*std::abs(field<float>(view,24))<=field<UINT>(target,8) &&
+       2*std::abs(field<float>(view,4))+h*std::abs(field<float>(view,28))<=field<UINT>(target,12)){
+        release(view);
+        return full;
+    }
+    reinterpret_cast<MakeMatrix>(base+0x2923a0)(view,&world);
+    reinterpret_cast<MakeMatrix>(base+0x292560)(view,&projection);
+    release(view);
+    return preview::visiblePart(world,projection,w,h,flipX,flipY,crop);
+}
 FigureBuffer** drawFigure(Figure* shape,FigureBuffer** out,void* scene,UINT w,UINT h,
                           const float* rgba,float line,BYTE rounded,UINT format){
     auto original=[&]{return drawOriginal(shape,out,scene,w,h,rgba,line,rounded,format);};
-    if(_ReturnAddress()!=base+0x29b9cf || !watching || !direct || !shape || !shape->path || !rgba ||
-       !w || !h || w>16384 || h>16384 || format || shape->kind==1 ||
-       (shape->kind==2 && (line*2>=w || line*2>=h)))return original();
+    if(_ReturnAddress()!=base+0x29b9cf || !watching || !direct || input.keepNative || !shape || !out || !rgba ||
+       !w || !h || w>16384 || h>16384 || format || shape->kind==1)return original();
     auto service=*reinterpret_cast<BYTE* const*>(base+0x5c2918);
     if(!service || *reinterpret_cast<UINT*>(service+0x138)!=DXGI_FORMAT_R16G16B16A16_FLOAT)return original();
     auto dc=*reinterpret_cast<ID3D11DeviceContext**>(service+0x110);
     if(!dc)return original();
+    preview::Crop crop{};
+    bool camera=false;
+    const preview::Crop* clip=nullptr;
+#ifndef PREVIEW_UNCLIPPED
+    if(gpuFigures && input.out==out){
+        auto result=figureVisibility(scene,w,h,crop,camera);
+        if(result==preview::Visibility::outside){
+            std::lock_guard lock(figureGate);
+            if(watching && direct && gpuFigures){
+                ++stats.culled;
+                stats.cameraCulled+=camera;
+                stats.skippedPixels+=w*h;
+                *out=nullptr;
+                return out;
+            }
+        }else if(result==preview::Visibility::partial)clip=&crop;
+    }
+#endif
+    if(!shape->path || (shape->kind==2 && (line*2>=w || line*2>=h)))return original();
     const float offset=shape->kind==3?0.5f:0.f;
     const float width=w-2*offset,height=h-2*offset;
     float scale;
@@ -145,26 +267,32 @@ FigureBuffer** drawFigure(Figure* shape,FigureBuffer** out,void* scene,UINT w,UI
         preview::Outline outline(w,h,rgba);
         if(path && SUCCEEDED(path->Simplify(D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES,nullptr,0.0625f,&outline))
            && SUCCEEDED(outline.Close())){
-            std::lock_guard lock(gate);
-            if(watching && painter.paint(dc,outline.data)){
+            std::lock_guard lock(figureGate);
+            auto allocate=[&]{
                 auto memory=reinterpret_cast<void*(*)(size_t)>(base+0x2eb4c4)(sizeof(FigureBuffer));
                 memset(memory,0,sizeof(FigureBuffer));
                 auto make=reinterpret_cast<FigureBuffer*(*)(void*,UINT,UINT,UINT)>(base+0x1f4850);
                 *out=make(memory,w,h,DXGI_FORMAT_R16G16B16A16_FLOAT);
-                D3D11_BOX box{0,0,0,w,h,1};
-                dc->CopySubresourceRegion((*out)->texture,0,0,0,0,painter.target.Get(),0,&box);
+                return (*out)->texture;
+            };
+            if(watching && painter.paint(dc,outline.data,allocate,clip)){
+                if(clip){
+                    ++stats.clipped;
+                    stats.cameraClipped+=camera;
+                    stats.skippedPixels+=w*h-(crop.right-crop.left)*(crop.bottom-crop.top);
+                }
                 ++stats.shaderDraws;
                 return out;
             }
         }
     }
     auto result=original();
-    std::lock_guard lock(gate);
-    ++stats.draws;
+    std::lock_guard lock(figureGate);
+    if(watching)++stats.draws;
     return result;
 }
 void clearProxies(void*){
-    std::lock_guard lock(gate);
+    std::scoped_lock lock(gate,figureGate);
     rendering={};
     painter={};
     queue.invalidate();
@@ -378,7 +506,7 @@ uintptr_t readFrame(void* out,Source* src) {
     const auto c0=threadCycles();
     bool gpu=false;
     {
-        std::lock_guard lock(gate);
+        std::scoped_lock lock(gate,figureGate);
         queue.forget(out);
         if(direct && !bench.verify && (fitted() || (!layoutKnown && preload)) && !failed){
             try{gpu=send(out,src);}catch(...){gpu=false;}
@@ -487,7 +615,7 @@ void loadBench(){
 }
 void onState(void*) {
     bool playing=editor->get_edit_state()==EDIT_HANDLE::EDIT_STATE_PLAY;
-    std::lock_guard lock(gate);
+    std::scoped_lock lock(gate,figureGate);
     if(playing && !csv.empty())loadBench();
     watching=playing;
     if(!playing && stats.requests) {
@@ -511,6 +639,12 @@ void onState(void*) {
              <<','<<stats.tasks<<','<<stats.taskMs<<','<<(tscHz?stats.taskCycles*1000/tscHz:0)
              <<','<<(tscHz?stats.readCycles*1000/tscHz:0)<<','<<stats.renderThread
              <<','<<gpuFigures.load()<<','<<stats.draws<<','<<stats.shaderDraws<<'\n';
+            auto path=csv.parent_path()/"visibility064.csv";
+            bool first=!fs::exists(path,e) || fs::file_size(path,e)==0;
+            std::ofstream v(path,std::ios::app);
+            if(first)v<<"culled,clipped,camera_culled,camera_clipped,skipped_pixels\n";
+            v<<stats.culled<<','<<stats.clipped<<','<<stats.cameraCulled<<','
+             <<stats.cameraClipped<<','<<stats.skippedPixels<<'\n';
         }
     }
     if(!playing){
@@ -562,6 +696,10 @@ bool install() try {
         if(memcmp(disk->at(r),base+r,32))compatible=false;
     if(compatible)
         g->add("48 8B C4 55 53 56 57 41 54 41 55 41 56 41 57 48 8D 68 88 48 81 EC 38 01 00 00 C5 F8 29 70 A8 C5 F8 29 78 98 C5 78 29 40 88 C5 78 29 88 78 FF FF FF C5 78 29 90 68",drawFigure,drawOriginal);
+    for(auto r:{0x1b7630,0x294b55,0x1b77eb,0x139ea0,0x2923a0,0x292560,0x12d920,0x1c1690,0x139d90,0x136ca0,0x12f8e0})
+        if(memcmp(disk->at(r),base+r,32))compatible=false;
+    if(compatible)
+        g->add("48 8B C4 48 89 70 18 48 89 78 20 41 56 48 81 EC 90 00 00 00 48 8B FA C5 F8 29 70 E8 48 8B F1 C5 F8 29 78 D8",loadFigure,loadOriginal);
     g->enable();
     hooks=g.release();
     return true;
@@ -589,8 +727,8 @@ void figureMode(HWND w,HINSTANCE){
     Counts c;
     {std::lock_guard lock(gate);c=previous;}
     wchar_t text[512]{};
-    swprintf_s(text,L"図形の GPU 描画　%s\n前回の対象図形　シェーダー %u 回　Direct2D %u 回\n\n映像表示で Direct3D 11 を選んでください。\n再生中は塗りつぶした図形を毎回 GPU で描画します。\n輪郭の色や滑らかさが標準描画と異なることがあります。\n停止中の編集画面と書き出しには適用しません。\n\n図形の GPU 描画を使いますか？",
-        gpuFigures?L"有効":L"無効",c.shaderDraws,c.draws);
+    swprintf_s(text,L"図形の GPU 描画　%s\n前回の対象図形　シェーダー %u 回　Direct2D %u 回\n画面外でスキップ %u 回　部分描画 %u 回\nうちカメラ制御あり　スキップ %u 回　部分描画 %u 回\n\n映像表示で Direct3D 11 を選んでください。\n再生中は画面内に映る範囲を判定できる図形だけ描画範囲を絞ります。\n輪郭の色や滑らかさが標準描画と異なることがあります。\n停止中の編集画面と書き出しには適用しません。\n\n図形の GPU 描画を使いますか？",
+        gpuFigures?L"有効":L"無効",c.shaderDraws,c.draws,c.culled,c.clipped,c.cameraCulled,c.cameraClipped);
     int choice=MessageBoxW(w,text,L"PreviewDirect",MB_YESNOCANCEL|MB_ICONQUESTION|(gpuFigures?MB_DEFBUTTON1:MB_DEFBUTTON2));
     if((choice==IDYES || choice==IDNO) && gpuFigures.exchange(choice==IDYES)!=(choice==IDYES))
         clearProxies(nullptr);
@@ -617,7 +755,7 @@ void proxyMode(HWND w,HINSTANCE){
 }
 EXTERN_C __declspec(dllexport) DWORD RequiredVersion(){return 2012200;}
 EXTERN_C __declspec(dllexport) COMMON_PLUGIN_TABLE* GetCommonPluginTable(){
-    static COMMON_PLUGIN_TABLE info{L"PreviewDirect",L"PreviewDirect 0.6.3 図形の GPU 描画"};
+    static COMMON_PLUGIN_TABLE info{L"PreviewDirect",L"PreviewDirect 0.6.4 図形の GPU 描画"};
     return &info;
 }
 EXTERN_C __declspec(dllexport) void RegisterPlugin(HOST_APP_TABLE* host){
