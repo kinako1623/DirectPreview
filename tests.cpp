@@ -207,11 +207,29 @@ void testFigures(ID3D11Device* dev){
         }
         dc->Unmap(stage.Get(),0);
     }
+    assert(painter.capacity==128);
+    FigurePainter host;
+    assert(host.init(dev,9));
+    UINT first=16,count=16;
+    dc->CSSetShader(host.shader.Get(),nullptr,0);
+    host.immediate->CSSetConstantBuffers1(0,1,host.params.GetAddressOf(),&first,&count);
+    dc->CSSetUnorderedAccessViews(0,1,host.view.GetAddressOf(),nullptr);
+    polygon.data.width=257;
+    assert(painter.paint(dc.Get(),polygon.data) && painter.capacity==512);
+    ComPtr<ID3D11Buffer> buffer;
+    ComPtr<ID3D11ComputeShader> shader;
+    ComPtr<ID3D11UnorderedAccessView> view;
+    UINT offset=0,length=0;
+    host.immediate->CSGetConstantBuffers1(0,1,&buffer,&offset,&length);
+    dc->CSGetShader(&shader,nullptr,nullptr);
+    dc->CSGetUnorderedAccessViews(0,1,&view);
+    assert(shader==host.shader && buffer==host.params && view==host.view && offset==first && length==count);
+    dc->ClearState();
     polygon.BeginFigure({1,1},D2D1_FIGURE_BEGIN_FILLED);
     assert(FAILED(polygon.Close()));
     polygon.data.width=1025;
     assert(!painter.paint(dc.Get(),polygon.data));
-    puts("PASS: GPU coverage, fresh color, multiple contours and oversized fallback");
+    puts("PASS: GPU coverage, fresh color, adaptive target, CS state restoration and fallback");
 }
 int main(){
     ComPtr<ID3D11Device> dev;

@@ -1,6 +1,6 @@
 #pragma once
 #include <d2d1.h>
-#include <d3d11.h>
+#include <d3d11_1.h>
 #include <wrl/client.h>
 #include <cmath>
 #include "paint.h"
@@ -51,25 +51,36 @@ struct Outline final : ID2D1SimplifiedGeometrySink {
     HRESULT STDMETHODCALLTYPE Close() override {return valid && data.count>=2?S_OK:E_FAIL;}
 };
 
-// Only the command resources survive the call. Every pixel in the output rectangle is overwritten.
+// Every call overwrites the entire output rectangle. No pixels are reused.
 struct FigurePainter {
     static constexpr UINT side=1024;
     Microsoft::WRL::ComPtr<ID3D11Device> device;
-    Microsoft::WRL::ComPtr<ID3D11DeviceContext> deferred;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext1> immediate;
     Microsoft::WRL::ComPtr<ID3D11Buffer> params;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> target;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> view;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> shader;
-    bool init(ID3D11Device* dev){
-        if(device.Get()==dev)return true;
-        *this={};
-        D3D11_BUFFER_DESC cb{sizeof(ShapeData),D3D11_USAGE_DYNAMIC,D3D11_BIND_CONSTANT_BUFFER,D3D11_CPU_ACCESS_WRITE};
-        D3D11_TEXTURE2D_DESC tex{side,side,1,1,DXGI_FORMAT_R16G16B16A16_FLOAT,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_UNORDERED_ACCESS};
-        if(FAILED(dev->CreateComputeShader(paintCode,sizeof paintCode,nullptr,&shader)) ||
-           FAILED(dev->CreateDeferredContext(0,&deferred)) || FAILED(dev->CreateBuffer(&cb,nullptr,&params)) ||
-           FAILED(dev->CreateTexture2D(&tex,nullptr,&target)) ||
-           FAILED(dev->CreateUnorderedAccessView(target.Get(),nullptr,&view)))return false;
-        device=dev;
+    UINT capacity{};
+    bool init(ID3D11Device* dev, UINT extent){
+        if(device.Get()!=dev){
+            *this={};
+            D3D11_BUFFER_DESC cb{sizeof(ShapeData),D3D11_USAGE_DYNAMIC,D3D11_BIND_CONSTANT_BUFFER,D3D11_CPU_ACCESS_WRITE};
+            Microsoft::WRL::ComPtr<ID3D11DeviceContext> dc;
+            dev->GetImmediateContext(&dc);
+            if(FAILED(dc.As(&immediate)) ||
+               FAILED(dev->CreateComputeShader(paintCode,sizeof paintCode,nullptr,&shader)) ||
+               FAILED(dev->CreateBuffer(&cb,nullptr,&params)))return false;
+            device=dev;
+        }
+        if(extent<=capacity)return true;
+        UINT size=128;
+        while(size<extent)size*=2;
+        D3D11_TEXTURE2D_DESC tex{size,size,1,1,DXGI_FORMAT_R16G16B16A16_FLOAT,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_UNORDERED_ACCESS};
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> next;
+        Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> nextView;
+        if(FAILED(dev->CreateTexture2D(&tex,nullptr,&next)) ||
+           FAILED(dev->CreateUnorderedAccessView(next.Get(),nullptr,&nextView)))return false;
+        target=std::move(next);view=std::move(nextView);capacity=size;
         return true;
     }
     bool paint(ID3D11DeviceContext* context,const ShapeData& data){
@@ -77,18 +88,29 @@ struct FigurePainter {
            size_t(data.width)*data.height*data.count>16u*1024*1024)return false;
         Microsoft::WRL::ComPtr<ID3D11Device> dev;
         context->GetDevice(&dev);
-        if(!init(dev.Get()))return false;
+        if(!init(dev.Get(),std::max(data.width,data.height)) || context->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE)return false;
         D3D11_MAPPED_SUBRESOURCE m{};
-        if(FAILED(deferred->Map(params.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&m)))return false;
+        if(FAILED(context->Map(params.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&m)))return false;
         memcpy(m.pData,&data,offsetof(ShapeData,edges)+data.count*sizeof(ShapeData::Edge));
-        deferred->Unmap(params.Get(),0);
-        deferred->CSSetShader(shader.Get(),nullptr,0);
-        deferred->CSSetConstantBuffers(0,1,params.GetAddressOf());
-        deferred->CSSetUnorderedAccessViews(0,1,view.GetAddressOf(),nullptr);
-        deferred->Dispatch((data.width+7)/8,(data.height+7)/8,1);
-        Microsoft::WRL::ComPtr<ID3D11CommandList> list;
-        if(FAILED(deferred->FinishCommandList(FALSE,&list))){*this={};return false;}
-        context->ExecuteCommandList(list.Get(),TRUE);
+        context->Unmap(params.Get(),0);
+        // The private resources cannot alias host inputs. Restore the three bindings we change.
+        Microsoft::WRL::ComPtr<ID3D11ComputeShader> oldShader;
+        Microsoft::WRL::ComPtr<ID3D11Buffer> oldBuffer;
+        Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> oldView;
+        ID3D11ClassInstance* classes[D3D11_SHADER_MAX_INTERFACES];
+        UINT n=D3D11_SHADER_MAX_INTERFACES,first=0,count=0;
+        context->CSGetShader(&oldShader,classes,&n);
+        immediate->CSGetConstantBuffers1(0,1,&oldBuffer,&first,&count);
+        context->CSGetUnorderedAccessViews(0,1,&oldView);
+        context->CSSetShader(shader.Get(),nullptr,0);
+        context->CSSetConstantBuffers(0,1,params.GetAddressOf());
+        context->CSSetUnorderedAccessViews(0,1,view.GetAddressOf(),nullptr);
+        context->Dispatch((data.width+7)/8,(data.height+7)/8,1);
+        context->CSSetUnorderedAccessViews(0,1,oldView.GetAddressOf(),nullptr);
+        if(oldBuffer)immediate->CSSetConstantBuffers1(0,1,oldBuffer.GetAddressOf(),&first,&count);
+        else context->CSSetConstantBuffers(0,1,oldBuffer.GetAddressOf());
+        context->CSSetShader(oldShader.Get(),n?classes:nullptr,n);
+        for(UINT i=0;i<n;++i)if(classes[i])classes[i]->Release();
         return true;
     }
 };
