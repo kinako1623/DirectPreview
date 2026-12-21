@@ -6,6 +6,7 @@
 #include <array>
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include "quad.h"
 #include "pixel.h"
 
@@ -63,6 +64,10 @@ struct Blit {
 struct Frame {
     void* key{};
     UINT w{},h{};
+    int number=-1;
+    uint64_t generation{};
+    bool replay{};
+    size_t bytes()const{return size_t(w)*h*4;}
     ComPtr<ID3D11Texture2D> write,read;
     ComPtr<IDXGIKeyedMutex> producer,consumer;
     ComPtr<ID3D11ShaderResourceView> view;
@@ -82,7 +87,12 @@ struct Frame {
 };
 struct Queue {
     static constexpr size_t budget=512ull*1024*1024;
+    static constexpr size_t proxyLimit=320ull*1024*1024;
     std::array<Frame,64> slots{};
+    std::map<int,Frame> proxies;
+    size_t proxyBytes{};
+    uint64_t generation=1;
+    int scene=-1;
     UINT width{},height{},storedW{},storedH{};
     size_t peakBytes{};
     bool full{};
@@ -90,6 +100,53 @@ struct Queue {
     ComPtr<ID3D11DeviceContext> encoder,screen,commands;
     ComPtr<ID3D11Texture2D> staging;
     Blit scale;
+    void invalidate(){
+        ++generation;
+        proxies.clear();
+        proxyBytes=0;
+        scene=-1;
+    }
+    void selectScene(int id){
+        if(scene!=id){invalidate();scene=id;}
+    }
+    void finish(){
+        if(screen)screen->ClearState();
+        if(proxies.empty()){*this={};return;}
+        for(auto& f:slots)f={};
+        staging.Reset();
+        peakBytes=proxyBytes;
+        full=false;
+    }
+    bool retain(Frame& f,Rect box) noexcept {
+        if(f.key || !f.view || f.number<0 || f.generation!=generation || scene<0)return false;
+        auto r=storage(box,width,height);
+        if(int(f.w)!=r.w || int(f.h)!=r.h || proxies.size()>=512 || proxyBytes+f.bytes()>proxyLimit)return false;
+        try{
+            auto [it,inserted]=proxies.try_emplace(f.number);
+            if(!inserted)return false;
+            proxyBytes+=f.bytes();
+            it->second=std::move(f);
+            f={};
+            return true;
+        }catch(...){return false;}
+    }
+    bool take(int id,int number,Rect box,void* key){
+        if(!key || id!=scene)return false;
+        auto it=proxies.find(number);
+        if(it==proxies.end())return false;
+        auto r=storage(box,width,height);
+        auto& saved=it->second;
+        if(int(saved.w)!=r.w || int(saved.h)!=r.h)return false;
+        for(auto& slot:slots)if(!slot.key){
+            proxyBytes-=saved.bytes();
+            slot=std::move(saved);
+            proxies.erase(it);
+            slot.replay=true;
+            slot.key=key;
+            return true;
+        }
+        return false;
+    }
     bool setBox(Rect box) {
         auto r=storage(box,width,height);
         if(!commands && (UINT(r.w)!=width || UINT(r.h)!=height)){
@@ -123,7 +180,7 @@ struct Queue {
     Frame* claim() {
         full=false;
         Frame* empty=nullptr;
-        size_t allocated=0;
+        size_t allocated=proxyBytes;
         for(auto& f:slots) {
             if(!f.key && f.view && (f.w!=storedW || f.h!=storedH))f={};
             if(f.view){
@@ -137,21 +194,29 @@ struct Queue {
         peakBytes=std::max(peakBytes,allocated);
         return empty;
     }
-    bool push(Frame* f,void* key,ID3D11Texture2D* rgba) {
-        if(!f || !key || !rgba || f->w!=storedW || f->h!=storedH)return false;
+    // Taking the keyed mutex flushes the context, so callers that time the GPU acquire first.
+    bool acquire(Frame* f) {
+        if(f && f->producer && f->producer->AcquireSync(0,5)==S_OK)return true;
+        if(f)*f={};
+        return false;
+    }
+    bool push(Frame* f,void* key,ID3D11Texture2D* rgba,bool acquired=false) {
+        if(!f || !key || !rgba || f->w!=storedW || f->h!=storedH){if(acquired && f)*f={};return false;}
         ComPtr<ID3D11CommandList> list;
         if(storedW!=width || storedH!=height){
             ComPtr<ID3D11ShaderResourceView> view;
-            if(!f->output && FAILED(src->CreateRenderTargetView(f->write.Get(),nullptr,&f->output)))return false;
-            if(FAILED(src->CreateShaderResourceView(rgba,nullptr,&view)))return false;
+            if((!f->output && FAILED(src->CreateRenderTargetView(f->write.Get(),nullptr,&f->output))) ||
+               FAILED(src->CreateShaderResourceView(rgba,nullptr,&view))){if(acquired)*f={};return false;}
             scale.draw(commands.Get(),f->output.Get(),view.Get(),{0,0,int(storedW),int(storedH)});
-            if(FAILED(commands->FinishCommandList(FALSE,&list)))return false;
+            if(FAILED(commands->FinishCommandList(FALSE,&list))){if(acquired)*f={};return false;}
         }
-        if(f->producer->AcquireSync(0,5)!=S_OK){*f={};return false;}
+        if(!acquired && !acquire(f))return false;
         if(list)encoder->ExecuteCommandList(list.Get(),TRUE);
         else encoder->CopyResource(f->write.Get(),rgba);
         if(FAILED(f->producer->ReleaseSync(1))){*f={};return false;}
         f->key=key;
+        f->replay=false;
+        f->number=-1;
         return true;
     }
     bool mapOriginal(Frame& f,D3D11_MAPPED_SUBRESOURCE& m) {
@@ -161,7 +226,7 @@ struct Queue {
                 D3D11_USAGE_STAGING,0,D3D11_CPU_ACCESS_READ};
             if(FAILED(dst->CreateTexture2D(&d,nullptr,&staging)))return false;
         }
-        if(f.consumer->AcquireSync(1,50)!=S_OK)return false;
+        if(f.consumer->AcquireSync(f.replay?0:1,50)!=S_OK)return false;
         screen->CopyResource(staging.Get(),f.read.Get());
         if(FAILED(f.consumer->ReleaseSync(0)))return false;
         return SUCCEEDED(screen->Map(staging.Get(),0,D3D11_MAP_READ,0,&m));
@@ -220,7 +285,7 @@ struct Screen {
             if(FAILED(chain->GetBuffer(0,IID_PPV_ARGS(&back))) ||
                FAILED(q.dst->CreateRenderTargetView(back.Get(),nullptr,&target)))return false;
         }
-        if(f.consumer->AcquireSync(1,50)!=S_OK)return false;
+        if(f.consumer->AcquireSync(f.replay?0:1,50)!=S_OK)return false;
         if(area.w!=r.w || area.h!=r.h){
             constexpr float black[]{0,0,0,1};
             dc->ClearRenderTargetView(target.Get(),black);

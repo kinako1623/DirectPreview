@@ -25,11 +25,17 @@ Display displayOriginal{};
 const auto base=reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr));
 avihook::Group* hooks{};
 std::atomic<bool> direct{true};
+// Off by default: replayed frames can hide changes the host can't report, such as scripts and external files.
+std::atomic<bool> proxyEnabled{false};
 std::mutex gate;
 preview::Queue queue;
 preview::Screen screen;
-bool ready=false,failed=false,layoutKnown=false,preload=false;
+bool ready=false,failed=false,layoutKnown=false,preload=false,remembered=false;
 int failure=0;
+// Switches read from PreviewBench.flag at each playback, for A/B runs in one build.
+struct BenchOptions { bool seed=true,recover=true; } bench;
+// Until a playback's first display, reuse the last valid panel so prebuffered frames start small.
+bool fitted(){return ready || (bench.seed && !layoutKnown && remembered);}
 struct Layout {
     HWND window;
     preview::Rect box;
@@ -55,6 +61,15 @@ Layout layout(void* target) {
 struct Counts {
     uint64_t requests=0,scaled=0,displayed=0,bytes=0;
     UINT storedW=0,storedH=0,resizes=0,centered=0;
+    UINT jobs=0,hits=0,used=0,created=0;
+    double renderMs=0;
+    UINT format=0;
+    uint64_t seeded=0,dropped=0,gpuFrames=0;
+    double gpuMs=0;
+    // Benchmark only: host video tasks, wall time and the render thread's own CPU cycles.
+    uint64_t tasks=0,taskCycles=0,readCycles=0;
+    DWORD renderThread=0;
+    double taskMs=0;
     uint64_t sent=0,presented=0,missed=0,mapped=0;
     double ms=0;
     Clock::time_point start{},first{},last{};
@@ -70,6 +85,78 @@ Counts stats,previous;
 std::atomic<bool> watching{};
 fs::path csv;
 EDIT_HANDLE* editor{};
+// Only the standard player's video task has this callback in the checked host.
+struct VideoTask {
+    void* table;
+    unsigned char* worker;
+    int kind,scene,number;
+    unsigned char reserved[60];
+    void** callback;
+};
+static_assert(offsetof(VideoTask,callback)==0x58);
+using RenderTask=void(*)(VideoTask*);
+RenderTask renderOriginal{};
+struct RenderTag {
+    int number=-1;
+    uint64_t generation{};
+};
+RenderTag rendering;
+thread_local Source proxySource{};
+void clearProxies(void*){
+    std::lock_guard lock(gate);
+    rendering={};
+    queue.invalidate();
+    if(!watching)queue.finish();
+}
+double tscHz=0;
+uint64_t threadCycles(){
+    ULONG64 c{};
+    QueryThreadCycleTime(GetCurrentThread(),&c);
+    return c;
+}
+// Benchmark only: cycles the render thread spent computing versus the task's wall time.
+// The gap is waiting, mostly for the GPU or for room in the playback buffer.
+void timedRender(VideoTask* task){
+    if(csv.empty())return renderOriginal(task);
+    const auto start=Clock::now();
+    const auto c0=threadCycles();
+    renderOriginal(task);
+    const auto cycles=threadCycles()-c0;
+    std::lock_guard lock(gate);
+    ++stats.tasks;
+    stats.renderThread=GetCurrentThreadId();
+    stats.taskCycles+=cycles;
+    stats.taskMs+=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+}
+void renderTask(VideoTask* task){
+    if(!watching || !direct || task->kind!=3 || task->number<0 ||
+       task->table!=base+0x4beb10 || !task->callback || *task->callback!=base+0x4be298 ||
+       task->number<*reinterpret_cast<const int*>(task->worker+0x220))
+        return renderOriginal(task);
+    if(!proxyEnabled)return timedRender(task);
+    const auto start=Clock::now();
+    bool hit=false;
+    {
+        std::lock_guard lock(gate);
+        ++stats.jobs;
+        if(proxyEnabled && !failed && watching){
+            queue.selectScene(task->scene);
+            if(fitted())
+                hit=queue.take(task->scene,task->number,last.box,&proxySource);
+            if(!hit)rendering={task->number,queue.generation};
+        }
+    }
+    // Never hold gate across the player callback. It acquires the playback mutex.
+    if(hit){
+        int number=task->number;
+        using Enqueue=void(*)(void*,int*,Source*);
+        reinterpret_cast<Enqueue>(const_cast<unsigned char*>(base)+0x28d700)(task->callback,&number,&proxySource);
+    }else timedRender(task);
+    std::lock_guard lock(gate);
+    if(hit)queue.forget(&proxySource);
+    rendering={};
+    stats.renderMs+=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+}
 struct RgbaView {
     UINT w{},h{},pitch{},format{};
     void* pixels{};
@@ -118,6 +205,50 @@ struct alignas(16) ColorTarget {
 };
 static_assert(offsetof(ColorTarget,rgba)==0x20 && offsetof(ColorTarget,rest)==40);
 std::optional<ColorTarget> color;
+// Benchmark only: GPU time of the color pass and the copy or scale into the queue.
+struct GpuClock {
+    preview::ComPtr<ID3D11Query> q[8][3];
+    preview::ComPtr<ID3D11DeviceContext> dc;
+    int head=0,pending=0;
+    bool open=false;
+    void poll(){
+        while(pending){
+            auto& s=q[head];
+            D3D11_QUERY_DATA_TIMESTAMP_DISJOINT f{};
+            UINT64 a{},b{};
+            constexpr UINT flag=D3D11_ASYNC_GETDATA_DONOTFLUSH;
+            if(dc->GetData(s[0].Get(),&f,sizeof f,flag)!=S_OK || dc->GetData(s[1].Get(),&a,sizeof a,flag)!=S_OK ||
+               dc->GetData(s[2].Get(),&b,sizeof b,flag)!=S_OK)return;
+            if(!f.Disjoint && f.Frequency && b>=a){stats.gpuMs+=double(b-a)*1000/f.Frequency;++stats.gpuFrames;}
+            head=(head+1)%8;--pending;
+        }
+    }
+    void begin(ID3D11Device* dev,ID3D11DeviceContext* ctx){
+        if(!dc){
+            for(auto& s:q){
+                D3D11_QUERY_DESC d{D3D11_QUERY_TIMESTAMP_DISJOINT,0};
+                if(FAILED(dev->CreateQuery(&d,&s[0])))return;
+                d.Query=D3D11_QUERY_TIMESTAMP;
+                if(FAILED(dev->CreateQuery(&d,&s[1])) || FAILED(dev->CreateQuery(&d,&s[2])))return;
+            }
+            dc=ctx;
+        }
+        poll();
+        if(pending==8)return;
+        auto& s=q[(head+pending)%8];
+        dc->Begin(s[0].Get());dc->End(s[1].Get());
+        open=true;
+    }
+    void end(){
+        if(!open)return;
+        auto& s=q[(head+pending)%8];
+        dc->End(s[2].Get());dc->End(s[0].Get());
+        // ReleaseSync already submitted the work; submit the closing stamp with it, not with the next frame.
+        dc->Flush();
+        ++pending;open=false;
+    }
+};
+std::optional<GpuClock> gpuClock;
 bool send(void* out,Source* src) {
     using namespace preview;
     if(!src->texture)return false;
@@ -129,43 +260,75 @@ bool send(void* out,Source* src) {
     src->texture->GetDesc(&d);
     if(d.SampleDesc.Count!=1 || d.ArraySize!=1 || d.Width!=w || d.Height!=h ||
        FAILED(device->CreateShaderResourceView(src->texture,nullptr,&original)))return false;
-    if(!queue.init(device.Get(),w,h,ready?last.box:Rect{}))return false;
+    const bool fits=fitted();
+    if(!queue.init(device.Get(),w,h,fits?last.box:Rect{}))return false;
     auto frame=queue.claim();
     if(!frame)return false;
+    stats.format=d.Format;
+    if(!queue.acquire(frame))return false;
+    if(!csv.empty()){
+        if(!gpuClock)gpuClock.emplace();
+        gpuClock->begin(device.Get(),queue.encoder.Get());
+    }
     auto host=const_cast<uint8_t*>(base);
     // The color pass and queue copy share one immediate context, so the next pass can reuse the target.
     if(!color || color->service!=src->service || color->w!=w || color->h!=h){
         auto& buffer=color.emplace();
         buffer.service=src->service;
         reinterpret_cast<void(*)(void*,UINT,UINT)>(host+0x1f2a70)(&buffer,w,h);
-        if(!buffer.rgba){color.reset();return false;}
+        if(!buffer.rgba){color.reset();if(gpuClock)gpuClock->end();*frame={};return false;}
     }
     auto shader=*static_cast<unsigned char**>(out)+0xb0;
     reinterpret_cast<void(*)(void*,void*,ID3D11ShaderResourceView*,int)>(host+0x1f21f0)(shader,&*color,original.Get(),0);
-    if(!queue.push(frame,out,color->rgba))return false;
-    if(ready){
+    const bool pushed=queue.push(frame,out,color->rgba,true);
+    if(gpuClock)gpuClock->end();
+    if(!pushed)return false;
+    if(proxyEnabled && fits && rendering.number>=0 && rendering.generation==queue.generation){
+        int number{};
+        memcpy(&number,static_cast<unsigned char*>(out)-8,sizeof number);
+        if(number==rendering.number){
+            frame->number=number;
+            frame->generation=rendering.generation;
+        }
+    }
+    if(fits){
         if(stats.storedW && (stats.storedW!=frame->w || stats.storedH!=frame->h))++stats.resizes;
         stats.storedW=frame->w;stats.storedH=frame->h;
         if(frame->w<w || frame->h<h)++stats.scaled;
+        if(!ready)++stats.seeded;
     }
     return true;
 }
 uintptr_t readFrame(void* out,Source* src) {
+    if(src==&proxySource){
+        std::lock_guard lock(gate);
+        queue.forget(out);
+        if(auto f=queue.find(src)){
+            f->key=out;
+            // A playback served only from proxies never reaches the timed path below.
+            if(!stats.requests)stats.start=Clock::now();
+            ++stats.hits;++stats.sent;++stats.requests;
+        }
+        return 0;
+    }
     if(_ReturnAddress()!=base+0x28ba35 || !src)return readOriginal(out,src);
     auto start=Clock::now();
+    const auto c0=threadCycles();
     bool gpu=false;
     {
         std::lock_guard lock(gate);
         queue.forget(out);
-        if(direct && (ready || (!layoutKnown && preload)) && !failed){
+        if(direct && (fitted() || (!layoutKnown && preload)) && !failed){
             try{gpu=send(out,src);}catch(...){gpu=false;}
-            if(!gpu && ready && !queue.full){failed=true;failure=2;}
+            if(!gpu && fitted() && !queue.full){failed=true;failure=2;}
             if(!gpu)preload=false;
         }
     }
     uintptr_t ret=gpu?0:readOriginal(out,src);
     double cost=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+    const auto cycles=threadCycles()-c0;
     std::lock_guard lock(gate);
+    stats.readCycles+=cycles;
     if(!stats.requests){
         stats.start=start;
         preload=!gpu && direct && last.zoom==0 && matchesPicture(out,src->w,src->h);
@@ -183,9 +346,14 @@ uintptr_t displayFrame(void* target,void* image) {
     MappedPicture fallback;
     {
         std::lock_guard lock(gate);
-        last=layout(target);
+        auto next=layout(target);
+        if((layoutKnown || !queue.proxies.empty()) &&
+           (last.window!=next.window || last.box.w!=next.box.w || last.box.h!=next.box.h || last.zoom!=next.zoom))
+            queue.invalidate();
+        last=next;
         layoutKnown=true;
         ready=last.valid();
+        remembered=ready;
         if(auto f=queue.find(image)){
             queued=true;
             if(ready){
@@ -198,8 +366,19 @@ uintptr_t displayFrame(void* target,void* image) {
                 ++stats.mapped;
                 stats.bytes+=uint64_t(f->w)*f->h*4;
             }
-            else if(!shown){*f={};failed=true;failure=3;++stats.missed;}
-            else ++stats.presented;
+            else if(!shown){
+                *f={};
+                // A minimized or fixed-zoom panel can't take small frames. Drop them and keep
+                // the GPU path for when the panel is valid again, unless drawing itself failed.
+                if(ready || !bench.recover){failed=true;failure=3;++stats.missed;}
+                else ++stats.dropped;
+            }
+            else {
+                ++stats.presented;
+                const bool replay=f->replay;
+                if(replay)++stats.used;
+                if(proxyEnabled && queue.retain(*f,last.box) && !replay)++stats.created;
+            }
         }
         if(!shown && screen.child)screen.hide();
     }
@@ -212,23 +391,52 @@ uintptr_t displayFrame(void* target,void* image) {
     }
     return ret;
 }
+// Benchmark only: key=value lines in PreviewBench.flag, applied when a playback starts.
+void loadBench(){
+    std::ifstream f(csv.parent_path()/L"PreviewBench.flag");
+    std::string line;
+    while(std::getline(f,line)){
+        auto eq=line.find('=');
+        if(eq==std::string::npos)continue;
+        auto key=line.substr(0,eq);
+        bool on=line.compare(eq+1,1,"1")==0;
+        if(key=="direct")direct=on;
+        else if(key=="proxy" && renderOriginal){proxyEnabled=on;if(!on)queue.invalidate();}
+        else if(key=="seed")bench.seed=on;
+        else if(key=="recover")bench.recover=on;
+    }
+}
 void onState(void*) {
     bool playing=editor->get_edit_state()==EDIT_HANDLE::EDIT_STATE_PLAY;
     std::lock_guard lock(gate);
     watching=playing;
+    if(playing && !csv.empty())loadBench();
     if(!playing && stats.requests) {
         previous=stats;
         if(!csv.empty()) {
+            std::error_code e;
+            bool fresh=!fs::exists(csv,e) || fs::file_size(csv,e)==0;
             std::ofstream f(csv,std::ios::app);
+            if(fresh)f<<"direct,requests,scaled,displayed,fps,bytes,ms,sent,presented,missed,failure,box_x,box_y,box_w,box_h,"
+                "zoom,ready,stored_w,stored_h,mapped,peak_shared,startup_ms,resizes,centered,proxy,jobs,created,hits,used,"
+                "proxies,proxy_bytes,render_ms,format,seed,recover,seeded,dropped,gpu_ms,gpu_frames,"
+                "tasks,task_ms,task_cpu_ms,read_cpu_ms,render_tid\n";
             f<<direct.load()<<','<<stats.requests<<','<<stats.scaled<<','<<stats.displayed<<','<<stats.fps()
              <<','<<stats.bytes<<','<<stats.ms<<','<<stats.sent<<','<<stats.presented<<','<<stats.missed<<','<<failure
              <<','<<last.box.x<<','<<last.box.y<<','<<last.box.w<<','<<last.box.h<<','<<last.zoom<<','<<ready
              <<','<<stats.storedW<<','<<stats.storedH<<','<<stats.mapped<<','<<queue.peakBytes<<','<<stats.startupMs()
-             <<','<<stats.resizes<<','<<stats.centered<<'\n';
+             <<','<<stats.resizes<<','<<stats.centered<<','<<proxyEnabled.load()<<','<<stats.jobs
+             <<','<<stats.created<<','<<stats.hits<<','<<stats.used<<','<<queue.proxies.size()
+             <<','<<queue.proxyBytes<<','<<stats.renderMs<<','<<stats.format<<','<<bench.seed
+             <<','<<bench.recover<<','<<stats.seeded<<','<<stats.dropped<<','<<stats.gpuMs<<','<<stats.gpuFrames
+             <<','<<stats.tasks<<','<<stats.taskMs<<','<<(tscHz?stats.taskCycles*1000/tscHz:0)
+             <<','<<(tscHz?stats.readCycles*1000/tscHz:0)<<','<<stats.renderThread<<'\n';
         }
     }
     if(!playing){
-        screen.close();color.reset();queue={};ready=failed=layoutKnown=preload=false;failure=0;stats={};
+        if(failed || !direct || !proxyEnabled)queue.invalidate();
+        gpuClock.reset();
+        screen.close();color.reset();queue.finish();rendering={};ready=failed=layoutKnown=preload=false;failure=0;stats={};
     }
 }
 bool install() try {
@@ -246,10 +454,28 @@ bool install() try {
     for(auto r:{0x28ba30,0x1f0c40,0x830e0,0x1f2a70,0x1f21f0,0x1f2880,0x89d7b,0x8fd3c})
         if(memcmp(disk->at(r),base+r,32))return false;
     auto folder=fs::path(file).parent_path();
-    if(fs::is_regular_file(folder/L"PreviewBench.flag"))csv=folder/L"viewport.csv";
+    if(fs::is_regular_file(folder/L"PreviewBench.flag")){
+        csv=folder/L"bench.csv";
+        // Thread cycle counts tick at the TSC rate; calibrate it once against the performance counter.
+        LARGE_INTEGER f{},a{},b{};
+        QueryPerformanceFrequency(&f);QueryPerformanceCounter(&a);
+        auto r0=__rdtsc();
+        Sleep(50);
+        auto r1=__rdtsc();
+        QueryPerformanceCounter(&b);
+        tscHz=double(r1-r0)*f.QuadPart/double(b.QuadPart-a.QuadPart);
+    }
     auto g=std::make_unique<avihook::Group>();
     g->add("48 89 5C 24 18 55 56 57 48 83 EC 50 48 8B 05 3D B4 37 00 48 33 C4 48 89 44 24 48",readFrame,readOriginal);
     g->add("48 89 5C 24 18 55 56 57 48 81 EC 90 00 00 00 48 8B 05 9A 8F 4E 00",displayFrame,displayOriginal);
+    // The hook is installed whenever the host matches; proxyEnabled only switches its use.
+    bool proxyUsable=true;
+    for(auto r:{0x29a590,0x29a69e,0x28d700,0x28b870,0x28b9bd})
+        if(memcmp(disk->at(r),base+r,32))proxyUsable=false;
+    if(*reinterpret_cast<const uint8_t* const*>(base+0x4be2a8)!=base+0x28d700 ||
+       *reinterpret_cast<const uint8_t* const*>(base+0x4beb20)!=base+0x29a590)proxyUsable=false;
+    if(proxyUsable)
+        g->add("48 89 5C 24 10 57 48 81 EC C0 00 00 00 48 8B 05 EC 1A 2D 00 48 33 C4 48 89 84 24 B0 00 00 00 48 8B D9 8B 49",renderTask,renderOriginal);
     g->enable();
     hooks=g.release();
     return true;
@@ -265,18 +491,47 @@ void displayMode(HWND w,HINSTANCE){
     swprintf_s(text,L"現在の映像表示　%s\n前回の再生　%.2f fps\n最後の先読みサイズ　%s\nDirect3D 11 で表示　%llu / %llu 枚\nCPU への読み戻し　%llu 枚\n表示失敗　%llu 枚\n\n自動倍率では映像と先読み画像を表示欄に合わせます。\nDirect3D 11 を使いますか？\n「いいえ」で標準表示に戻ります。",
         direct?L"Direct3D 11":L"標準",c.fps(),dimensions,c.presented,c.displayed,c.requests-c.sent+c.mapped,c.missed);
     int choice=MessageBoxW(w,text,L"PreviewDirect",MB_YESNOCANCEL|MB_ICONQUESTION|(direct?MB_DEFBUTTON1:MB_DEFBUTTON2));
-    if(choice==IDYES||choice==IDNO)direct=choice==IDYES;
+    if(choice==IDYES||choice==IDNO){
+        direct=choice==IDYES;
+        if(!direct)clearProxies(nullptr);
+    }
+}
+void proxyMode(HWND w,HINSTANCE){
+    if(!hooks || !renderOriginal || editor->get_edit_state()!=EDIT_HANDLE::EDIT_STATE_EDIT){
+        MessageBoxW(w,L"対象外のバージョンか、再生・出力中です。",L"PreviewDirect",MB_OK);return;
+    }
+    Counts c;
+    size_t count,bytes;
+    {
+        std::lock_guard lock(gate);
+        c=previous;count=queue.proxies.size();bytes=queue.proxyBytes;
+    }
+    wchar_t msg[600]{};
+    swprintf_s(msg,L"プロキシ編集　%s\nGPU に保持中　%zu 枚　%.1f MiB\n前回の再生　新規 %u 枚　再利用 %u 枚\n\n自動倍率と Direct3D 11 が必要です。初回の再生で表示サイズの画像を作り、同じ区間の再生で描画を省きます。\n毎回変化するスクリプトや外部で更新した素材の確認には無効にしてください。\n\nプロキシ編集を使いますか？\n「いいえ」で無効にし、保持した画像を破棄します。",
+        proxyEnabled?L"有効":L"無効",count,bytes/1048576.,c.created,c.used);
+    int choice=MessageBoxW(w,msg,L"PreviewDirect",MB_YESNOCANCEL|MB_ICONQUESTION|(proxyEnabled?MB_DEFBUTTON1:MB_DEFBUTTON2));
+    if(choice==IDYES||choice==IDNO){
+        proxyEnabled=choice==IDYES;
+        if(!proxyEnabled)clearProxies(nullptr);
+    }
 }
 }
 EXTERN_C __declspec(dllexport) DWORD RequiredVersion(){return 2012200;}
 EXTERN_C __declspec(dllexport) COMMON_PLUGIN_TABLE* GetCommonPluginTable(){
-    static COMMON_PLUGIN_TABLE info{L"PreviewDirect",L"PreviewDirect 0.4.0 Direct3D 11 プレビュー表示"};
+    static COMMON_PLUGIN_TABLE info{L"PreviewDirect",L"PreviewDirect 0.5.0 プロキシ編集"};
     return &info;
 }
 EXTERN_C __declspec(dllexport) void RegisterPlugin(HOST_APP_TABLE* host){
     editor=host->create_edit_handle();
     if(editor && install())host->register_event_listener(EVENT_TYPE::CHANGE_EDIT_STATE,nullptr,onState);
     host->register_config_menu(L"PreviewDirect 映像表示",displayMode);
+    if(hooks && renderOriginal){
+        host->register_event_listener(EVENT_TYPE::UPDATE_OBJECT,nullptr,clearProxies);
+        host->register_event_listener(EVENT_TYPE::CHANGE_EDIT_SCENE,nullptr,clearProxies);
+        host->register_project_load_handler([](PROJECT_FILE*){clearProxies(nullptr);});
+        host->register_clear_cache_handler([](EDIT_SECTION*){clearProxies(nullptr);});
+    }
+    host->register_config_menu(L"PreviewDirect プロキシ編集",proxyMode);
 }
 EXTERN_C __declspec(dllexport) void UninitializePlugin(){
     if(hooks && hooks->close()){delete hooks;hooks=nullptr;}
@@ -284,5 +539,5 @@ EXTERN_C __declspec(dllexport) void UninitializePlugin(){
         HMODULE pin{};
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,
                            reinterpret_cast<LPCWSTR>(&readFrame),&pin);
-    } else {screen.close();color.reset();queue={};}
+    } else {gpuClock.reset();screen.close();color.reset();queue={};}
 }

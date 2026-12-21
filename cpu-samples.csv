@@ -1,0 +1,6 @@
+project,mode,fps,displayed,reused,read_bytes,elapsed_us,samples,other,driver_thread,end_draw,update_resource,bitmap_from_surface,read_copy,vs_constant_buffers,create_srv,clock_spin,display_bitmap
+Proxy-Heavy.aup2,standard,36.2884,147,0,1219276800,4400376,7602,1507,2748,2069,136,290,209,157,157,186,143
+Proxy-Heavy.aup2,off,43.044,174,0,0,4401845,7933,1630,2953,2314,179,321,0,145,172,219,0
+Proxy-Heavy.aup2,on,60.0655,240,166,0,4405928,7143,1014,1330,1019,79,143,0,60,78,3420,0
+Orbit-4K60.aup2,standard,60.0298,240,0,7962624000,4181128,4535,865,538,50,6,15,956,6,7,1346,746
+Orbit-4K60.aup2,off,60.0782,240,0,0,4085237,4430,607,132,62,4,6,0,4,5,3610,0

@@ -114,9 +114,75 @@ void testResize(ID3D11Device* dev){
     q.screen->Unmap(stage.Get(),0);
     puts("PASS: mixed sizes, centered old frames, full-resolution restoration, 3:1 stripe average");
 }
+void testProxy(ID3D11Device* dev){
+    Queue q;
+    Rect box{0,0,80,45};
+    int key{};
+    q.selectScene(3);
+    assert(q.init(dev,320,180,box));
+    D3D11_TEXTURE2D_DESC d{320,180,1,1,DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_SHADER_RESOURCE};
+    ComPtr<ID3D11Texture2D> src;
+    assert(SUCCEEDED(dev->CreateTexture2D(&d,nullptr,&src)));
+    auto f=q.claim();
+    assert(q.push(f,&key,src.Get()));
+    f->number=41;f->generation=q.generation;
+    for(int i=0;i<4;i++){
+        assert(f->consumer->AcquireSync(f->replay?0:1,500)==S_OK);
+        assert(SUCCEEDED(f->consumer->ReleaseSync(0)));
+        f->key=nullptr;
+        assert(q.retain(*f,box));
+        q.finish();
+        assert(q.proxyBytes==80*45*4 && q.proxies.size()==1);
+        assert(!q.take(4,41,box,&key) && !q.take(3,42,box,&key));
+        assert(!q.take(3,41,{0,0,160,90},&key));
+        assert(q.take(3,41,box,&key));
+        assert(q.proxyBytes==0 && q.proxies.empty());
+        f=q.find(&key);
+        assert(f && f->replay);
+    }
+    q.invalidate();
+    f->key=nullptr;
+    assert(!q.retain(*f,box));
+    q.finish();
+    assert(!q.dst && q.proxies.empty());
+    puts("PASS: proxy replay, scene, time, size and edit invalidation");
+}
+void testOddFootprint(ID3D11Device* dev){
+    // 1920 -> 716 has a non-integer footprint: the 2x2 bilinear taps must match the exact area average.
+    Queue q;
+    constexpr UINT w=1920,h=1080;
+    std::vector<UINT> pixels(w*h);
+    for(UINT y=0;y<h;y++)for(UINT x=0;x<w;x++)pixels[y*w+x]=x%3==0?0xffffffff:0xff000000;
+    D3D11_TEXTURE2D_DESC d{w,h,1,1,DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_SHADER_RESOURCE};
+    D3D11_SUBRESOURCE_DATA data{pixels.data(),4*w,0};
+    ComPtr<ID3D11Texture2D> src,stage;
+    assert(SUCCEEDED(dev->CreateTexture2D(&d,&data,&src)));
+    assert(q.init(dev,w,h,{0,0,737,403}) && q.storedW==716 && q.storedH==403);
+    int key{};
+    assert(q.push(q.claim(),&key,src.Get()));
+    auto f=q.find(&key);
+    assert(f && f->consumer->AcquireSync(1,500)==S_OK);
+    d.Width=716;d.Height=403;d.Usage=D3D11_USAGE_STAGING;d.BindFlags=0;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+    assert(SUCCEEDED(q.dst->CreateTexture2D(&d,nullptr,&stage)));
+    q.screen->CopyResource(stage.Get(),f->read.Get());
+    assert(SUCCEEDED(f->consumer->ReleaseSync(0)));
+    D3D11_MAPPED_SUBRESOURCE m{};
+    assert(SUCCEEDED(q.screen->Map(stage.Get(),0,D3D11_MAP_READ,0,&m)));
+    auto row=static_cast<const BYTE*>(m.pData)+m.RowPitch*200;
+    const double step=double(w)/716;
+    for(UINT x=0;x<716;x++){
+        double lo=x*step,hi=std::min(lo+step,double(w)),sum=0;
+        for(UINT t=UINT(lo);t<hi;t++)if(t%3==0)sum+=std::min(hi,t+1.0)-std::max(lo,double(t));
+        assert(std::abs(row[x*4]-sum/step*255)<=1.0);
+    }
+    q.screen->Unmap(stage.Get(),0);
+    puts("PASS: non-integer footprint matches the exact area average");
+}
 int main(){
     ComPtr<ID3D11Device> dev;
     assert(SUCCEEDED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&dev,nullptr,nullptr)));
     testQueue(dev.Get());
     testResize(dev.Get());
+    testProxy(dev.Get());
+    testOddFootprint(dev.Get());
 }
