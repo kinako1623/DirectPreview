@@ -36,15 +36,20 @@ template<class P,class D> double measure(P& p,D& data,int n){
     assert(!freq.Disjoint);
     return double(t1-t0)*1e6/freq.Frequency/n;
 }
-int main(){
+int main(int argc,char**){
     assert(SUCCEEDED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&dev,nullptr,&dc)));
     reference::preview::FigurePainter old;
     preview::FigurePainter now;
-    for(int n:{3,6,10,24,25,32,48,96,127,128,129,255,256}){
+    assert(now.init(dev.Get(),1));
+    if(argc>1)now.streaming=false;
+    printf("constant buffer streaming: %s\n",now.streaming?"yes":"no");
+    UINT wraps=0;
+    size_t checked=0;
+    for(int n:{3,6,10,24,25,32,33,48,64,65,96,97,127,128,129,160,161,192,193,224,225,255,256}){
         double oldTime=0,newTime=0;
         size_t mismatch=0,total=0;
-        for(UINT size:{9,32,57,62,63,64,65,72,83,88,127,203,251,1024}){
-            UINT w=size==1024?64:size,h=size==1024?1024:size-2;
+        for(UINT size:{9,32,57,62,63,64,65,72,83,88,127,203,251,255,256,257,511,512,513,1023,1024}){
+            UINT w=size>=255?64:size,h=size>=255?size:size-2;
             float color[]={0.071f,0.6512f,0.99f,0.871f};
             reference::preview::Outline a(w,h,color);
             preview::Outline b(w,h,color);
@@ -56,7 +61,12 @@ int main(){
             a.BeginFigure(point(0),D2D1_FIGURE_BEGIN_FILLED);b.BeginFigure(point(0),D2D1_FIGURE_BEGIN_FILLED);
             for(int i=1;i<n;i++){auto p=point(i);a.AddLines(&p,1);b.AddLines(&p,1);}
             a.EndFigure(D2D1_FIGURE_END_CLOSED);b.EndFigure(D2D1_FIGURE_END_CLOSED);
+            auto before=now.nextOffset;
             assert(old.paint(dc.Get(),a.data));assert(now.paint(dc.Get(),b.data));
+            if(now.streaming){
+                assert(now.nextOffset<=now.streamBytes && now.nextOffset%256==0);
+                wraps+=now.nextOffset<before;
+            }
             ComPtr<ID3D11Texture2D> stage;
             D3D11_TEXTURE2D_DESC d{2*w,h,1,1,DXGI_FORMAT_R16G16B16A16_FLOAT,{1,0},D3D11_USAGE_STAGING,0,D3D11_CPU_ACCESS_READ};
             assert(SUCCEEDED(dev->CreateTexture2D(&d,nullptr,&stage)));
@@ -71,7 +81,7 @@ int main(){
             }
             dc->Unmap(stage.Get(),0);
             total+=w*h;
-            if(size==72||size==251){
+            if(argc==1 && (size==72||size==251) && (n==3 || n==10 || n==25 || n==48 || n==96 || n==127 || n==128 || n==129 || n==256)){
                 oldTime=0;newTime=0;
                 for(int j=0;j<4;j++){
                     int loops=size==72?180:90;auto t0=measure(old,a.data,loops);
@@ -84,7 +94,10 @@ int main(){
         printf("edges %d: mismatch %zu/%zu pixels\n",n,mismatch,total);
         fflush(stdout);
         assert(!mismatch);
+        checked+=total;
     }
+    assert(!now.streaming || wraps);
+    printf("All %zu pixels matched, %u wraps observed in pixel checks.\n",checked,wraps);
 }
 
 
