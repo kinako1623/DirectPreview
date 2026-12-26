@@ -1,0 +1,25 @@
+#pragma code_page(65001)
+#include <windows.h>
+#include "settings.h"
+
+IDD_SETTINGS DIALOGEX 0, 0, 300, 246
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "PreviewDirect の設定"
+FONT 9, "Yu Gothic UI"
+BEGIN
+    GROUPBOX "再生中の GPU 描画", -1, 8, 6, 284, 84
+    AUTOCHECKBOX "映像を Direct3D 11 で表示する", IDC_DIRECT, 18, 20, 260, 12, WS_GROUP | WS_TABSTOP
+    AUTOCHECKBOX "図形を GPU で描画する", IDC_FIGURES, 30, 35, 248, 12
+    AUTOCHECKBOX "文字を GPU で描画する", IDC_TEXTS, 30, 50, 248, 12
+    LTEXT "図形と文字は輪郭の滑らかさが標準の描画と少し変わります。停止中の編集画面と書き出しには使いません。", IDC_GPU_NOTE, 18, 66, 264, 20
+    GROUPBOX "シーンの入れ子", -1, 8, 96, 284, 62
+    AUTOCHECKBOX "子シーンの映像を GPU に置いたまま親シーンへ渡す", IDC_NESTED, 18, 110, 260, 12, WS_GROUP | WS_TABSTOP
+    LTEXT "VRAM の上限", -1, 30, 127, 48, 10
+    EDITTEXT IDC_LIMIT_MB, 80, 125, 46, 13, ES_NUMBER | ES_RIGHT | ES_AUTOHSCROLL
+    LTEXT "MiB　空欄は自動で、専用 VRAM の 25%", -1, 131, 127, 152, 10
+    LTEXT "停止中の編集画面と書き出しにも使います。", IDC_NESTED_NOTE, 18, 143, 264, 10
+    GROUPBOX "前回の再生", -1, 8, 164, 284, 52
+    LTEXT "", IDC_RESULT, 18, 176, 268, 38
+    DEFPUSHBUTTON "OK", IDOK, 176, 224, 56, 16, WS_GROUP
+    PUSHBUTTON "キャンセル", IDCANCEL, 236, 224, 56, 16
+END

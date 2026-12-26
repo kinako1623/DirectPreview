@@ -5,6 +5,8 @@
 #include "models.h"
 #include "host.h"
 #include "plugin2.h"
+#include "settings.h"
+#include "log.h"
 #include <dwrite_2.h>
 #include <intrin.h>
 #include <atomic>
@@ -16,6 +18,13 @@
 #include <filesystem>
 #include <unordered_map>
 #include <unordered_set>
+namespace nsb { // built in from ../NestedSceneBoost
+std::wstring install();
+void logFallbacks();
+const wchar_t* cacheIniPath();
+std::optional<uint64_t> cacheLimitBytes(const wchar_t* ini,bool useEnvironment);
+bool saveCacheLimit(std::optional<unsigned> mib);
+}
 namespace {
 namespace fs=std::filesystem;
 using Clock=std::chrono::steady_clock;
@@ -1112,7 +1121,7 @@ void loadSettings(){
     gpuFigures=read(L"Figures",false);
     gpuTexts=read(L"Texts",false);
 }
-void saveSettings(HWND w){
+bool saveSettings(){
     bool saved=!settings.empty();
     auto write=[&](const wchar_t* name,bool value){
         saved=saved && WritePrivateProfileStringW(L"PreviewDirect",name,value?L"1":L"0",settings.c_str());
@@ -1120,70 +1129,105 @@ void saveSettings(HWND w){
     write(L"Direct3D",direct);
     write(L"Figures",gpuFigures);
     write(L"Texts",gpuTexts);
-    if(!saved)MessageBoxW(w,L"設定を保存できませんでした。今回の起動中だけ有効です。",L"PreviewDirect",MB_OK|MB_ICONWARNING);
+    return saved;
 }
-void displayMode(HWND w,HINSTANCE){
-    if(!hooks || editor->get_edit_state()!=EDIT_HANDLE::EDIT_STATE_EDIT){
-        MessageBoxW(w,L"対象外のバージョンか、再生・出力中です。",L"PreviewDirect",MB_OK);return;
-    }
+// Why the built-in NestedSceneBoost is not running. Empty while it is.
+std::wstring nestedOff;
+void startNested(){
+    // A separate NestedSceneBoost.aux2 replaces the same functions. If it came first, leave them to it.
+    if(GetModuleHandleW(L"NestedSceneBoost.aux2")){nestedOff=L"別に導入した NestedSceneBoost.aux2 が動作しています。";return;}
+    // Its pictures live in the host's cache and are released by code in here, so stay loaded.
+    HMODULE pin{};
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,reinterpret_cast<LPCWSTR>(&startNested),&pin);
+    const auto step=nsb::install();
+    if(!step.empty())nestedOff=L"この AviUtl2 では使えません。検査に失敗した項目: "+step;
+}
+void enableChecks(HWND w){
+    const bool on=hooks && IsDlgButtonChecked(w,IDC_DIRECT);
+    EnableWindow(GetDlgItem(w,IDC_DIRECT),hooks!=nullptr);
+    EnableWindow(GetDlgItem(w,IDC_FIGURES),on && drawOriginal);
+    EnableWindow(GetDlgItem(w,IDC_TEXTS),on && textOriginal);
+    EnableWindow(GetDlgItem(w,IDC_NESTED),nestedOff.empty());
+    EnableWindow(GetDlgItem(w,IDC_LIMIT_MB),nestedOff.empty() && IsDlgButtonChecked(w,IDC_NESTED));
+}
+void showResult(HWND w){
     Counts c;
     {std::lock_guard lock(gate);c=previous;}
-    wchar_t text[512]{},dimensions[64]=L"対象なし";
-    if(c.storedW)swprintf_s(dimensions,L"%u × %u",c.storedW,c.storedH);
-    swprintf_s(text,L"現在の映像表示　%s\n前回の再生　%.2f fps\n最後の先読みサイズ　%s\nDirect3D 11 で表示　%llu / %llu 枚\nCPU への読み戻し　%llu 枚\n表示失敗　%llu 枚\n\n自動倍率では映像と先読み画像を表示欄に合わせます。\nDirect3D 11 を使いますか？\n「いいえ」で標準表示に戻ります。",
-        direct?L"Direct3D 11":L"標準",c.fps(),dimensions,c.presented,c.displayed,c.requests-c.sent+c.mapped,c.missed);
-    int choice=MessageBoxW(w,text,L"PreviewDirect",MB_YESNOCANCEL|MB_ICONQUESTION|(direct?MB_DEFBUTTON1:MB_DEFBUTTON2));
-    if(choice==IDYES||choice==IDNO){
-        direct=choice==IDYES;
-        saveSettings(w);
-    }
+    wchar_t text[640]=L"まだ再生していません。";
+    if(c.requests)swprintf_s(text,L"再生速度 %.2f fps　先読みサイズ %u × %u\nDirect3D 11 で表示 %llu / %llu 枚　表示失敗 %llu 枚　CPU への読み戻し %llu 枚\n"
+        L"図形　GPU %u 回　Direct2D %u 回　画面外で省略 %u 回　部分描画 %u 回\n文字　GPU %u 回　うち一部を Direct2D %u 回",
+        c.fps(),c.storedW,c.storedH,c.presented,c.displayed,c.missed,c.requests-c.sent+c.mapped,
+        c.shaderDraws,c.draws,c.culled,c.clipped,c.texts,c.mixedTexts);
+    SetDlgItemTextW(w,IDC_RESULT,text);
+    if(!hooks)SetDlgItemTextW(w,IDC_GPU_NOTE,L"この AviUtl2 のバージョンでは使えません。");
+    if(!nestedOff.empty())SetDlgItemTextW(w,IDC_NESTED_NOTE,nestedOff.c_str());
 }
-void figureMode(HWND w,HINSTANCE){
-    if(!hooks || !drawOriginal || editor->get_edit_state()!=EDIT_HANDLE::EDIT_STATE_EDIT){
-        MessageBoxW(w,L"対象外のバージョンか、再生・出力中です。",L"PreviewDirect",MB_OK);return;
+// False if the VRAM limit is not a number the user could mean.
+bool applyChecks(HWND w){
+    std::optional<unsigned> limit; // none lets NestedSceneBoost choose
+    if(!IsDlgButtonChecked(w,IDC_NESTED))limit=0;
+    else if(GetWindowTextLengthW(GetDlgItem(w,IDC_LIMIT_MB))){
+        BOOL valid{};
+        limit=GetDlgItemInt(w,IDC_LIMIT_MB,&valid,FALSE);
+        if(!valid || !*limit)return false;
     }
-    Counts c;
-    {std::lock_guard lock(gate);c=previous;}
-    wchar_t text[512]{};
-    swprintf_s(text,L"図形の GPU 描画　%s\n前回の対象図形　シェーダー %u 回　Direct2D %u 回\n画面外でスキップ %u 回　部分描画 %u 回\nうちカメラ制御あり　スキップ %u 回　部分描画 %u 回\n\n映像表示で Direct3D 11 を選んでください。\n再生中は画面内に映る範囲を判定できる図形だけ描画範囲を絞ります。\n輪郭の色や滑らかさが標準描画と異なることがあります。\n停止中の編集画面と書き出しには適用しません。\n\n図形の GPU 描画を使いますか？",
-        gpuFigures?L"有効":L"無効",c.shaderDraws,c.draws,c.culled,c.clipped,c.cameraCulled,c.cameraClipped);
-    int choice=MessageBoxW(w,text,L"PreviewDirect",MB_YESNOCANCEL|MB_ICONQUESTION|(gpuFigures?MB_DEFBUTTON1:MB_DEFBUTTON2));
-    if(choice==IDYES || choice==IDNO){
-        gpuFigures=choice==IDYES;
-        saveSettings(w);
+    {
+        std::scoped_lock lock(gate,figureGate);
+        direct=IsDlgButtonChecked(w,IDC_DIRECT)!=0;
+        gpuFigures=IsDlgButtonChecked(w,IDC_FIGURES)!=0;
+        gpuTexts=IsDlgButtonChecked(w,IDC_TEXTS)!=0;
     }
+    bool saved=saveSettings();
+    if(nestedOff.empty())saved=nsb::saveCacheLimit(limit) && saved;
+    if(!saved)MessageBoxW(w,L"設定を保存できませんでした。プラグインのフォルダーに書き込めるか確認してください。\nGPU 描画の変更は今回の起動中だけ有効です。",
+                          L"PreviewDirect",MB_OK|MB_ICONWARNING);
+    return true;
 }
-void textMode(HWND w,HINSTANCE){
-    if(!hooks || !textOriginal || editor->get_edit_state()!=EDIT_HANDLE::EDIT_STATE_EDIT){
-        MessageBoxW(w,L"対象外のバージョンか、再生・出力中です。",L"PreviewDirect",MB_OK);return;
+INT_PTR CALLBACK settingsDialog(HWND w,UINT message,WPARAM wp,LPARAM){
+    if(message==WM_INITDIALOG){
+        CheckDlgButton(w,IDC_DIRECT,direct);
+        CheckDlgButton(w,IDC_FIGURES,gpuFigures);
+        CheckDlgButton(w,IDC_TEXTS,gpuTexts);
+        const auto limit=nsb::cacheLimitBytes(nsb::cacheIniPath(),false);
+        CheckDlgButton(w,IDC_NESTED,!limit || *limit);
+        SendDlgItemMessageW(w,IDC_LIMIT_MB,EM_SETLIMITTEXT,7,0);
+        if(limit && *limit)SetDlgItemInt(w,IDC_LIMIT_MB,UINT(*limit>>20),FALSE);
+        enableChecks(w);
+        showResult(w);
+        return TRUE;
     }
-    Counts c;
-    {std::lock_guard lock(gate);c=previous;}
-    wchar_t text[512]{};
-    swprintf_s(text,L"文字の GPU 描画　%s\n前回の再生　GPU で描いたテキスト %u 回\nうち一部を Direct2D で描画 %u 回\n\n映像表示で Direct3D 11 を選んでください。\n絵文字、画像、取り消し線、縁取り文字(角)は Direct2D で描きます。\n輪郭の滑らかさが標準描画と少し異なります。\n停止中の編集画面と書き出しには適用しません。\n\n文字の GPU 描画を使いますか？",
-        gpuTexts?L"有効":L"無効",c.texts,c.mixedTexts);
-    int choice=MessageBoxW(w,text,L"PreviewDirect",MB_YESNOCANCEL|MB_ICONQUESTION|(gpuTexts?MB_DEFBUTTON1:MB_DEFBUTTON2));
-    if(choice==IDYES || choice==IDNO){
-        gpuTexts=choice==IDYES;
-        saveSettings(w);
+    if(message!=WM_COMMAND)return FALSE;
+    const int id=LOWORD(wp);
+    if(id==IDC_DIRECT || id==IDC_NESTED)enableChecks(w);
+    else if(id==IDOK && !applyChecks(w)){
+        MessageBoxW(w,L"VRAM の上限には 1 以上の整数を入力してください。空欄にすると自動で決めます。",L"PreviewDirect",MB_OK|MB_ICONWARNING);
+        SetFocus(GetDlgItem(w,IDC_LIMIT_MB));
     }
+    else if(id==IDOK || id==IDCANCEL)EndDialog(w,id);
+    return TRUE;
+}
+void openSettings(HWND w,HINSTANCE module){
+    if(editor && editor->get_edit_state()!=EDIT_HANDLE::EDIT_STATE_EDIT)
+        MessageBoxW(w,L"再生または出力を止めてから開いてください。",L"PreviewDirect",MB_OK);
+    else DialogBoxW(module,MAKEINTRESOURCEW(IDD_SETTINGS),w,settingsDialog);
 }
 }
 EXTERN_C __declspec(dllexport) DWORD RequiredVersion(){return 2012100;}
 EXTERN_C __declspec(dllexport) COMMON_PLUGIN_TABLE* GetCommonPluginTable(){
-    static COMMON_PLUGIN_TABLE info{L"PreviewDirect",L"PreviewDirect 0.12.0 プレビュー再生の高速化"};
+    static COMMON_PLUGIN_TABLE info{L"PreviewDirect",L"PreviewDirect 0.13.0 プレビュー再生と入れ子シーンの高速化"};
     return &info;
 }
+EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* handle){nsb::logger=handle;}
 EXTERN_C __declspec(dllexport) void RegisterPlugin(HOST_APP_TABLE* host){
     editor=host->create_edit_handle();
     loadSettings();
+    startNested(); // before the hooks below: it reads the host as built
     if(editor && install())host->register_event_listener(EVENT_TYPE::CHANGE_EDIT_STATE,nullptr,onState);
-    host->register_config_menu(L"PreviewDirect 映像表示",displayMode);
-    host->register_config_menu(L"PreviewDirect 図形の GPU 描画",figureMode);
-    host->register_config_menu(L"PreviewDirect 文字の GPU 描画",textMode);
+    host->register_config_menu(L"PreviewDirect",openSettings);
 }
 EXTERN_C __declspec(dllexport) void UninitializePlugin(){
     if(updateOriginal)setPollWindow(shortWindow,pollWindow);
+    if(nestedOff.empty())nsb::logFallbacks();
     if(hooks && hooks->close()){delete hooks;hooks=nullptr;}
     models.clear(true);
     if(hooks){

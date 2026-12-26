@@ -1,0 +1,10 @@
+#pragma once
+#define IDD_SETTINGS 101
+#define IDC_DIRECT 1001
+#define IDC_FIGURES 1002
+#define IDC_TEXTS 1003
+#define IDC_GPU_NOTE 1004
+#define IDC_NESTED 1005
+#define IDC_LIMIT_MB 1006
+#define IDC_NESTED_NOTE 1007
+#define IDC_RESULT 1008
