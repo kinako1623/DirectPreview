@@ -959,21 +959,27 @@ bool send(void* out,Source* src) {
     }
     return true;
 }
+// Reading a picture back made the host wait for the GPU. Without that the render thread can get tens of frames ahead
+// of a busy GPU. Presenting then waits for all of them, and by that time the host drops the queued frames as late.
+// Stay one frame ahead: waiting for every frame would keep the CPU and the GPU from working at the same time.
+std::atomic<bool> pace{true};
 uintptr_t readFrame(void* out,Source* src) {
     if(_ReturnAddress()!=host::at<0x28ba35>() || !src)return readOriginal(out,src);
     auto start=Clock::now();
     const auto c0=threadCycles();
     bool gpu=false;
+    preview::Mark earlier;
     {
         std::scoped_lock lock(gate,figureGate);
         queue.forget(out);
         if(direct && !bench.verify && (fitted() || (!layoutKnown && preload)) && !failed){
             try{gpu=send(out,src);}catch(...){gpu=false;}
-            if(gpu)sendFailures=0;
+            if(gpu){sendFailures=0;if(pace)earlier=queue.before(1);}
             else if(fitted() && !queue.full && persistent(sendFailures)){failed=true;failure=2;}
             if(!gpu)preload=false;
         }
     }
+    earlier.wait(); // not under the locks, the UI thread shows pictures under them
     uintptr_t ret=gpu?0:readOriginal(out,src);
 #ifdef PREVIEW_PIXEL_CHECK
     if(bench.verify && !gpu && matchesPicture(out,src->w,src->h)){
@@ -1088,6 +1094,7 @@ void loadBench(){
         else if(key=="parts")copyParts=on;
         else if(key=="shares")shareStills=on;
         else if(key=="views")keepViews=on;
+        else if(key=="pace")pace=on;
 #ifdef PREVIEW_PIXEL_CHECK
         else if(key=="verify")bench.verify=on;
 #endif
@@ -1350,7 +1357,7 @@ void openSettings(HWND w,HINSTANCE module){
 }
 EXTERN_C __declspec(dllexport) DWORD RequiredVersion(){return 2012100;}
 EXTERN_C __declspec(dllexport) COMMON_PLUGIN_TABLE* GetCommonPluginTable(){
-    static COMMON_PLUGIN_TABLE info{L"PreviewDirect",L"PreviewDirect 0.14.0 プレビュー再生と入れ子シーンの高速化"};
+    static COMMON_PLUGIN_TABLE info{L"PreviewDirect",L"PreviewDirect 0.14.1 プレビュー再生と入れ子シーンの高速化"};
     return &info;
 }
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* handle){nsb::logger=handle;}

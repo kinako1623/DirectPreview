@@ -45,6 +45,18 @@ void testQueue(ID3D11Device* dev){
         assert(!q.find(key));
     }
     puts("PASS: separate D3D11 devices, shared RGBA, skipped frame, reuse and fit");
+    assert(q.fence && q.pushed==12 && !q.before(12).fence && Mark{}.passed());
+    for(UINT64 behind:{1,0}){
+        const auto mark=q.before(behind);
+        assert(mark.fence && mark.value==12-behind);
+        mark.wait();
+        assert(mark.passed());
+    }
+    const auto start=GetTickCount64();
+    Mark never{q.fence,100};
+    never.wait();
+    assert(!never.passed() && GetTickCount64()-start>=900 && GetTickCount64()-start<3000);
+    puts("PASS: waiting for an earlier frame, and giving up on one that never ends");
     Queue large;
     assert(large.init(dev,3840,2160));
     assert(large.storedW==3840 && large.storedH==2160);

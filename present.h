@@ -1,6 +1,6 @@
 #pragma once
 #include <windows.h>
-#include <d3d11.h>
+#include <d3d11_4.h>
 #include <dxgi1_2.h>
 #include <wrl/client.h>
 #include <array>
@@ -80,6 +80,23 @@ struct Frame {
             SUCCEEDED(dst->CreateShaderResourceView(read.Get(),nullptr,&view));
     }
 };
+// A point in the work of the GPU. Without support for fences it counts as passed.
+struct Mark {
+    ComPtr<ID3D11Fence> fence;
+    UINT64 value{};
+    bool passed() const {return !fence || fence->GetCompletedValue()>=value;}
+    // For one thread only. Gives up after a second, like when the GPU hangs.
+    void wait() const {
+        static const HANDLE event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+        const auto end=GetTickCount64()+1000;
+        while(!passed()){
+            const auto now=GetTickCount64();
+            // An earlier wait that gave up may still set the event, so look again.
+            if(now>=end || FAILED(fence->SetEventOnCompletion(value,event)))return;
+            WaitForSingleObject(event,DWORD(end-now));
+        }
+    }
+};
 struct Queue {
     static constexpr size_t budget=512ull*1024*1024;
     std::array<Frame,64> slots{};
@@ -90,6 +107,9 @@ struct Queue {
     ComPtr<ID3D11DeviceContext> encoder,screen,commands;
     ComPtr<ID3D11Texture2D> staging;
     Blit scale;
+    ComPtr<ID3D11Fence> fence;
+    ComPtr<ID3D11DeviceContext4> marker;
+    UINT64 pushed{};
     void finish(){
         if(screen)screen->ClearState();
         *this={};
@@ -113,6 +133,9 @@ struct Queue {
         dev->GetImmediateContext(&encoder);
         src=dev;width=w;height=h;
         storedW=w;storedH=h;
+        ComPtr<ID3D11Device5> dev5;
+        if(FAILED(dev->QueryInterface(IID_PPV_ARGS(&dev5))) || FAILED(encoder.As(&marker)) ||
+           FAILED(dev5->CreateFence(0,D3D11_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)))){fence.Reset();marker.Reset();}
         return setBox(box);
     }
     Frame* find(void* key) {
@@ -160,10 +183,13 @@ struct Queue {
         if(!acquired && !acquire(f))return false;
         if(list)encoder->ExecuteCommandList(list.Get(),TRUE);
         else encoder->CopyResource(f->write.Get(),rgba);
+        if(marker)marker->Signal(fence.Get(),++pushed); // ReleaseSync submits it with the frame
         if(FAILED(f->producer->ReleaseSync(1))){*f={};return false;}
         f->key=key;
         return true;
     }
+    // The end of the frame that many before the last one pushed.
+    Mark before(UINT64 frames) const {return pushed>frames?Mark{fence,pushed-frames}:Mark{};}
     bool mapOriginal(Frame& f,D3D11_MAPPED_SUBRESOURCE& m) {
         if(f.w!=width || f.h!=height)return false;
         if(!staging){
