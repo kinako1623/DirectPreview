@@ -10,6 +10,8 @@ if the host logged an error, such as an object it could not load.
 import csv, ctypes, json, os, re, shutil, subprocess, sys, time
 from ctypes import wintypes
 
+import timing
+
 ROOT = os.path.dirname(os.path.abspath(__file__))
 TRIAL = os.environ.get("PREVIEW_TRIAL") or os.path.join(ROOT, "PreviewTrial")
 EXE = os.path.join(TRIAL, "aviutl2.exe")
@@ -313,6 +315,8 @@ def play_once(hwnd, play, timeout, path=CSV, pid=None):
         row = dict(numbers(rows[before]), timed_out=True)
     if load:
         row.update(load.finish())
+    if path == CSV:
+        row.update(timing.collect(TRIAL, options))
     return row
 
 
@@ -377,7 +381,7 @@ TOOL = {
                     "type": "object",
                     "properties": {
                         "label": {"type": "string"},
-                        "options": {"type": "object", "description": "direct, figures, texts, outlines, patterns, tags, ahead, blocks, stills, wait, seed, recover, clock (fills gpu_ms, off by default): 0 or 1"},
+                        "options": {"type": "object", "description": "direct, figures, texts, outlines, patterns, tags, ahead, blocks, stills, wait, seed, recover, clock (fills gpu_ms, off by default), commands (GPU and CPU time by D3D11 command, off by default), counts (pixels, threads and vertices by command instead of time, off by default), trace (when each frame is drawn, finished by the GPU and shown, off by default): 0 or 1"},
                         "before": {"type": "array", "items": {"type": "array", "items": {"type": "string"}},
                                    "description": "Menu paths to run before playing, e.g. [[\"編集\",\"キャッシュを破棄\"]]"},
                         "events": {"type": "array", "items": {"type": "object"},

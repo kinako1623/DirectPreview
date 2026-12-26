@@ -50,7 +50,7 @@ preview::Screen screen;
 bool ready=false,failed=false,layoutKnown=false,preload=false,remembered=false;
 int failure=0;
 // Switches read from PreviewBench.flag at each playback, for A/B runs in one build.
-struct BenchOptions { bool seed=true,recover=true,verify=false,clock=false; } bench;
+struct BenchOptions { bool seed=true,recover=true,verify=false,clock=false,commands=false,counts=false,trace=false; } bench;
 // A busy GPU can miss one deadline. Leave the GPU path only after three failures in a row.
 int sendFailures=0,drawFailures=0;
 bool persistent(int& count){return ++count>=3 || !bench.recover;}
@@ -794,7 +794,14 @@ double untilNext(BYTE* player){
 void updateVideo(BYTE* player){
     // Like the host, show at most a few pictures before going back to the message loop.
     for(int waits=0;;++waits){
+        if(preview::timeline.on){ // the pictures in the queue and the playback clock in seconds
+            LARGE_INTEGER now;
+            QueryPerformanceCounter(&now);
+            preview::timeline.add("update_begin",int(field<uint64_t>(player,0x4e0)),
+                double(now.QuadPart-field<int64_t>(player,0x4a0))/double(field<int64_t>(player,0x4a8))*field<double>(player,0x4b0));
+        }
         updateOriginal(player);
+        if(preview::timeline.on)preview::timeline.add("update_end",int(field<uint64_t>(player,0x4e0)));
         const double left=waits<4?untilNext(player):-1;
         if(!(left>shortWindow/2))return;
         LARGE_INTEGER due;
@@ -963,10 +970,14 @@ bool send(void* out,Source* src) {
 // of a busy GPU. Presenting then waits for all of them, and by that time the host drops the queued frames as late.
 // Stay one frame ahead: waiting for every frame would keep the CPU and the GPU from working at the same time.
 std::atomic<bool> pace{true};
+int frameNumber(const void* image){int n;memcpy(&n,static_cast<const BYTE*>(image)-8,sizeof n);return n;} // for the benchmark
 uintptr_t readFrame(void* out,Source* src) {
     if(_ReturnAddress()!=host::at<0x28ba35>() || !src)return readOriginal(out,src);
     auto start=Clock::now();
     const auto c0=threadCycles();
+    const int number=preview::timeline.on?frameNumber(out):-1;
+    preview::timeline.add("read_begin",number);
+    preview::commands.frame();
     bool gpu=false;
     preview::Mark earlier;
     {
@@ -974,13 +985,18 @@ uintptr_t readFrame(void* out,Source* src) {
         queue.forget(out);
         if(direct && !bench.verify && (fitted() || (!layoutKnown && preload)) && !failed){
             try{gpu=send(out,src);}catch(...){gpu=false;}
-            if(gpu){sendFailures=0;if(pace)earlier=queue.before(1);}
+            if(gpu){
+                sendFailures=0;
+                if(pace)earlier=queue.before(1);
+                preview::timeline.follow(queue.fence.Get(),queue.pushed,number);
+            }
             else if(fitted() && !queue.full && persistent(sendFailures)){failed=true;failure=2;}
             if(!gpu)preload=false;
         }
     }
     earlier.wait(); // not under the locks, the UI thread shows pictures under them
     uintptr_t ret=gpu?0:readOriginal(out,src);
+    preview::timeline.add("read_end",number,gpu);
 #ifdef PREVIEW_PIXEL_CHECK
     if(bench.verify && !gpu && matchesPicture(out,src->w,src->h)){
         int number{};
@@ -1011,6 +1027,8 @@ uintptr_t displayFrame(void* target,void* image) {
     if(site!=host::at<0x89d80>() && site!=host::at<0x8fd41>())return displayOriginal(target,image);
     bool queued=false,shown=false;
     MappedPicture fallback;
+    const int number=preview::timeline.on?frameNumber(image):-1;
+    preview::timeline.add("show_begin",number);
     {
         std::lock_guard lock(gate);
         auto next=layout(target);
@@ -1051,6 +1069,7 @@ uintptr_t displayFrame(void* target,void* image) {
     }
     uintptr_t ret=0;
     if(fallback.staging || !queued)ret=displayOriginal(target,image);
+    preview::timeline.add("show_end",number,shown);
     if(watching && (!queued || shown || fallback.staging)){
         std::lock_guard lock(gate);
         const auto now=Clock::now();
@@ -1069,6 +1088,7 @@ std::atomic<bool> keepViews{true};
 void loadBench(){
     std::ifstream f(csv.parent_path()/L"PreviewBench.flag");
     std::string line;
+    bench.commands=bench.counts=bench.trace=false;
     while(std::getline(f,line)){
         auto eq=line.find('=');
         if(eq==std::string::npos)continue;
@@ -1078,6 +1098,9 @@ void loadBench(){
         else if(key=="seed")bench.seed=on;
         else if(key=="recover")bench.recover=on;
         else if(key=="clock")bench.clock=on;
+        else if(key=="commands")bench.commands=on;
+        else if(key=="counts")bench.counts=on;
+        else if(key=="trace")bench.trace=on;
         else if(key=="wait" && updateOriginal){
             if(on)setPollWindow(pollWindow,shortWindow);
             else setPollWindow(shortWindow,pollWindow);
@@ -1108,6 +1131,8 @@ void onState(void*) {
     std::scoped_lock lock(gate,figureGate);
     if(playing)frameMs=info.rate>0?1000.*info.scale/info.rate:0;
     if(playing && !csv.empty())loadBench();
+    if(playing && bench.trace)preview::timeline.start();
+    if(playing && (bench.commands || bench.counts))preview::commands.start(hostContext(),bench.counts,tscHz);
     watching=playing;
     preview::views.on=playing && keepViews && viewsReady;
     if(!playing && stats.requests) {
@@ -1141,6 +1166,8 @@ void onState(void*) {
         }
     }
     if(!playing){
+        preview::timeline.save(csv.parent_path()/"trace.csv");
+        preview::commands.save(csv.parent_path()/"commands.csv");
         preview::views.clear();
         painter={};textPainter={};
         {std::lock_guard hold(movies.lock);movies.shown.clear();}
@@ -1357,7 +1384,7 @@ void openSettings(HWND w,HINSTANCE module){
 }
 EXTERN_C __declspec(dllexport) DWORD RequiredVersion(){return 2012100;}
 EXTERN_C __declspec(dllexport) COMMON_PLUGIN_TABLE* GetCommonPluginTable(){
-    static COMMON_PLUGIN_TABLE info{L"PreviewDirect",L"PreviewDirect 0.14.1 プレビュー再生と入れ子シーンの高速化"};
+    static COMMON_PLUGIN_TABLE info{L"PreviewDirect",L"PreviewDirect 0.15.0 プレビュー再生と入れ子シーンの高速化"};
     return &info;
 }
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* handle){nsb::logger=handle;}

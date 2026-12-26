@@ -8,6 +8,7 @@
 #include <cmath>
 #include "quad.h"
 #include "pixel.h"
+#include "trace.h"
 
 namespace preview {
 using Microsoft::WRL::ComPtr;
@@ -259,14 +260,18 @@ struct Screen {
             if(FAILED(chain->GetBuffer(0,IID_PPV_ARGS(&back))) ||
                FAILED(q.dst->CreateRenderTargetView(back.Get(),nullptr,&target)))return false;
         }
+        timeline.add("picture_wait");
         if(f.consumer->AcquireSync(1,50)!=S_OK)return false;
+        timeline.add("picture_ready");
         if(area.w!=r.w || area.h!=r.h){
             constexpr float black[]{0,0,0,1};
             dc->ClearRenderTargetView(target.Get(),black);
         }
         blit.draw(dc,target.Get(),f.view.Get(),area);
         if(FAILED(f.consumer->ReleaseSync(0)))return false;
+        timeline.add("present_begin");
         if(FAILED(chain->Present(0,0)))return false;
+        timeline.add("present_end");
         if(!IsWindowVisible(child) || memcmp(&r,&bounds,sizeof r)){
             if(!SetWindowPos(child,HWND_TOP,r.x,r.y,r.w,r.h,SWP_NOACTIVATE|SWP_SHOWWINDOW))return false;
             bounds=r;

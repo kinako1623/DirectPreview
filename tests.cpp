@@ -714,6 +714,52 @@ void testBuilds(){
     }
     printf("%s: %d AviUtl2 builds resolved, %d older ones refused\n",supported?"PASS":"SKIP",supported,refused);
 }
+// The benchmark's own instruments: they must see every command, leave the context as it was and follow the GPU.
+void testTrace(ID3D11Device* dev){
+    namespace fs=std::filesystem;
+    ComPtr<ID3D11DeviceContext> dc;
+    dev->GetImmediateContext(&dc);
+    D3D11_TEXTURE2D_DESC d{64,32,1,1,DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE};
+    ComPtr<ID3D11Texture2D> from,to;ComPtr<ID3D11RenderTargetView> target;ComPtr<ID3D11ShaderResourceView> view;
+    assert(SUCCEEDED(dev->CreateTexture2D(&d,nullptr,&from)) && SUCCEEDED(dev->CreateTexture2D(&d,nullptr,&to)));
+    assert(SUCCEEDED(dev->CreateRenderTargetView(to.Get(),nullptr,&target)) && SUCCEEDED(dev->CreateShaderResourceView(from.Get(),nullptr,&view)));
+    preview::Blit blit;
+    assert(blit.init(dev));
+    const auto file=fs::temp_directory_path()/"PreviewDirect-trace-test.csv";
+    const auto read=[&]{std::ifstream f(file);return std::string(std::istreambuf_iterator<char>(f),{});};
+    const auto methods=*reinterpret_cast<void**>(dc.Get());
+    for(bool counts:{false,true}){
+        preview::commands.start(dc.Get(),counts,1e9);
+        assert(*reinterpret_cast<void**>(dc.Get())!=methods);
+        for(int i=0;i<40;i++){
+            preview::commands.frame();
+            blit.draw(dc.Get(),target.Get(),view.Get(),{0,0,64,32});
+            dc->OMSetRenderTargets(0,nullptr,nullptr);
+            dc->CopyResource(from.Get(),to.Get());
+            dc->Flush();Sleep(1);
+        }
+        preview::commands.save(file);
+        assert(*reinterpret_cast<void**>(dc.Get())==methods);
+        const auto text=read();
+        const auto draw=text.find("Draw shader"),copy=text.find("CopyResource 64x32 format 28 <- 64x32 format 28");
+        assert(draw!=text.npos && copy!=text.npos);
+        double calls=0,gpu=0,cpu=0,pixels=0;
+        assert(sscanf_s(text.c_str()+text.rfind('\n',draw)+1,"%lf,%lf,%lf,%lf",&calls,&gpu,&cpu,&pixels)==4);
+        assert(calls>.9 && calls<1.1 && cpu>0 && (counts?std::abs(pixels/calls-64*32)<1:gpu>0));
+    }
+    preview::Queue q;
+    assert(q.init(dev,64,32));
+    preview::timeline.start();
+    if(q.fence)for(int i=0;i<3;i++){assert(SUCCEEDED(q.marker->Signal(q.fence.Get(),++q.pushed)));dc->Flush();preview::timeline.follow(q.fence.Get(),q.pushed,i);}
+    Sleep(50);
+    preview::timeline.save(file);
+    preview::timeline.add("late");
+    const auto text=read();
+    assert(!q.fence || (text.find("gpu_done,0,")!=text.npos && text.find("gpu_done,2,")!=text.npos));
+    std::error_code e;
+    fs::remove(file,e);
+    puts("PASS: commands counted and timed without changing the context, and the GPU followed");
+}
 int main(){
     testBuilds();
     testTags();
@@ -725,6 +771,7 @@ int main(){
     testQueue(dev.Get());
     testResize(dev.Get());
     testTextures(dev.Get());
+    testTrace(dev.Get());
     testFigures(dev.Get());
     testOddFootprint(dev.Get());
     testTexts(dev.Get());
