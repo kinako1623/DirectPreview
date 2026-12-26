@@ -1,5 +1,7 @@
 """PreviewDirect benchmark runner for the PreviewTrial copy of AviUtl2.
 
+Dialogs are reported and closed as they appear.
+
 Runs as a stdio MCP server (no arguments) or once from the command line:
     python bench.py run spec.json        (spec.json or "-" for stdin)
 It installs build/PreviewDirect.aux2, opens a project, plays it through the
@@ -7,7 +9,7 @@ host's own menu commands (so the window can stay in the background) and
 returns the rows the plugin appended to PreviewTrial/bench.csv. It fails instead
 if the host logged an error, such as an object it could not load.
 """
-import csv, ctypes, json, os, re, shutil, subprocess, sys, time
+import csv, ctypes, json, os, re, shutil, subprocess, sys, threading, time
 from ctypes import wintypes
 
 import timing
@@ -35,6 +37,7 @@ user32.GetMenuItemID.argtypes = [wintypes.HMENU, ctypes.c_int]
 user32.GetMenuStringW.argtypes = [wintypes.HMENU, wintypes.UINT, wintypes.LPWSTR, ctypes.c_int, wintypes.UINT]
 user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+user32.SendMessageTimeoutW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, ctypes.c_void_p, wintypes.UINT, wintypes.UINT, ctypes.c_void_p]
 user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
 user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
 WM_COMMAND, WM_CLOSE, WM_INITMENUPOPUP = 0x111, 0x10, 0x117
@@ -64,6 +67,53 @@ def main_window(pid, timeout=60):
             return found[0]
         time.sleep(0.25)
     raise RuntimeError("AviUtl2 main window did not appear")
+
+
+class Dialogs:
+    """Reports every dialog of the process on stderr the moment it appears, and presses its first button so that the run goes on."""
+    def __init__(self, pid):
+        self.pid, self.on, self.seen, self.found = pid, True, set(), []
+        self.thread = threading.Thread(target=self.watch, daemon=True)
+        self.thread.start()
+
+    def watch(self):
+        kind = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def name(hwnd):
+            buf = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(hwnd, buf, 256)
+            return buf.value
+
+        def text(hwnd):
+            buf = ctypes.create_unicode_buffer(4096)
+            user32.SendMessageTimeoutW(hwnd, 0xD, 4096, buf, 2, 300, None)  # WM_GETTEXT
+            return " ".join(buf.value.split())
+
+        def visit(hwnd, _):
+            owner = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+            if owner.value == self.pid and hwnd not in self.seen and user32.IsWindowVisible(hwnd) and name(hwnd) == "#32770":
+                self.seen.add(hwnd)
+                children = []
+                user32.EnumChildWindows(hwnd, kind(lambda child, _: children.append(child) or True), 0)
+                if any(name(c) == "msctls_progress32" for c in children):
+                    return True  # shows how far some work is, and its button would cancel it
+                buttons = [c for c in children if name(c) == "Button"]
+                said = " | ".join(t for t in [text(hwnd)] + [text(c) for c in children if c not in buttons] if t)
+                self.found.append(said)
+                print("dialog:", said, file=sys.stderr, flush=True)
+                if buttons:
+                    user32.PostMessageW(buttons[0], 0xF5, 0, 0)  # BM_CLICK
+            return True
+
+        while self.on:
+            user32.EnumWindows(kind(visit), 0)
+            time.sleep(0.1)
+
+    def stop(self):
+        self.on = False
+        self.thread.join(2)
+        return self.found
 
 
 def command(hwnd, path):
@@ -336,10 +386,13 @@ def run(project, plays, standard=True, plugin=BUILD, timeout=120, settle=3, mete
     proc = subprocess.Popen([EXE, project], cwd=TRIAL, stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     results = []
+    dialogs = Dialogs(proc.pid)
     try:
         hwnd = main_window(proc.pid)
         time.sleep(settle)
         check_loaded(old_logs)
+        if dialogs.found:
+            raise RuntimeError("the host showed a dialog, nothing was measured: " + "; ".join(dialogs.found))
         if standard and os.path.exists(os.path.join(TRIAL, "data", "Plugin", "AviStudio.aux2")):
             command(hwnd, STANDARD)
             time.sleep(1.5)
@@ -352,10 +405,11 @@ def run(project, plays, standard=True, plugin=BUILD, timeout=120, settle=3, mete
         user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
         proc.wait(timeout=20)
     finally:
+        dialogs.stop()
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=20)  # the next run starts by checking that this one is gone
-    return {"project": os.path.basename(project), "rows": results}
+    return {"project": os.path.basename(project), "rows": results, "dialogs": dialogs.found}
 
 
 TOOL = {

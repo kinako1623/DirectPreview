@@ -4,6 +4,7 @@
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 #include <cmath>
+#include <vector>
 #include "visibility.h"
 #include "textures.h"
 #include "paint.h"
@@ -55,6 +56,56 @@ struct Outline final : ID2D1SimplifiedGeometrySink {
     void STDMETHODCALLTYPE AddBeziers(const D2D1_BEZIER_SEGMENT*,UINT) override {valid=false;}
     void STDMETHODCALLTYPE EndFigure(D2D1_FIGURE_END) override {AddLines(&start,1);}
     HRESULT STDMETHODCALLTYPE Close() override {return valid && data.count>=2?S_OK:E_FAIL;}
+};
+
+// The middle line of a stroke with mitered corners. Its two sides, one of them backwards, enclose the stroke's area.
+struct Stroke final : ID2D1SimplifiedGeometrySink {
+    std::vector<D2D1_POINT_2F> points;
+    bool started=false,valid=true;
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID,void** out) override {if(out)*out=nullptr;return E_NOINTERFACE;}
+    ULONG STDMETHODCALLTYPE AddRef() override {return 2;}
+    ULONG STDMETHODCALLTYPE Release() override {return 1;}
+    void STDMETHODCALLTYPE SetFillMode(D2D1_FILL_MODE) override {}
+    void STDMETHODCALLTYPE SetSegmentFlags(D2D1_PATH_SEGMENT) override {}
+    void STDMETHODCALLTYPE BeginFigure(D2D1_POINT_2F p,D2D1_FIGURE_BEGIN) override {valid=valid && !started;started=true;points.assign(1,p);}
+    void STDMETHODCALLTYPE AddLines(const D2D1_POINT_2F* p,UINT n) override {
+        for(UINT i=0;i<n;i++)if(std::hypot(p[i].x-points.back().x,p[i].y-points.back().y)>1e-3f)points.push_back(p[i]);
+    }
+    void STDMETHODCALLTYPE AddBeziers(const D2D1_BEZIER_SEGMENT*,UINT) override {valid=false;}
+    void STDMETHODCALLTYPE EndFigure(D2D1_FIGURE_END end) override {valid=valid && end==D2D1_FIGURE_END_CLOSED;}
+    HRESULT STDMETHODCALLTYPE Close() override {return S_OK;}
+    // False where a side folds back on itself, or where Direct2D would cut the corner off.
+    bool sides(float half,Outline& out){
+        while(points.size()>1 && std::hypot(points.front().x-points.back().x,points.front().y-points.back().y)<=1e-3f)points.pop_back();
+        const size_t n=points.size();
+        if(!valid || n<3 || n>128 || !(half>0))return false;
+        std::vector<D2D1_POINT_2F> along(n),side[2];
+        for(size_t i=0;i<n;i++){
+            const float x=points[(i+1)%n].x-points[i].x,y=points[(i+1)%n].y-points[i].y,l=std::hypot(x,y);
+            along[i]={x/l,y/l};
+        }
+        for(auto& s:side)s.resize(n);
+        for(size_t i=0;i<n;i++){
+            const auto a=along[(i+n-1)%n],b=along[i];
+            const float k=1+a.x*b.x+a.y*b.y; // 2/k is the square of the miter's length
+            if(k<0.02f)return false;
+            const float x=-(a.y+b.y)*half/k,y=(a.x+b.x)*half/k;
+            side[0][i]={points[i].x+x,points[i].y+y};
+            side[1][n-1-i]={points[i].x-x,points[i].y-y};
+        }
+        for(size_t i=0;i<n;i++){
+            const auto& p=side[0][i];const auto& q=side[0][(i+1)%n];
+            const auto& r=side[1][n-1-i];const auto& s=side[1][n-1-(i+1)%n];
+            if((q.x-p.x)*along[i].x+(q.y-p.y)*along[i].y<=0 || (s.x-r.x)*along[i].x+(s.y-r.y)*along[i].y<=0)return false;
+        }
+        for(auto& s:side){
+            out.started=false;
+            out.BeginFigure(s[0],D2D1_FIGURE_BEGIN_FILLED);
+            out.AddLines(s.data()+1,UINT(n-1));
+            out.EndFigure(D2D1_FIGURE_END_CLOSED);
+        }
+        return SUCCEEDED(out.Close());
+    }
 };
 
 // Every call overwrites the entire output rectangle. No pixels are reused.

@@ -111,6 +111,7 @@ public:
         [&]<int... k>(std::integer_sequence<int,k...>){((table[watched[k].method]=&call<k>),...);}(std::make_integer_sequence<int,int(std::size(watched))>{});
         *reinterpret_cast<Method**>(host)=table;
     }
+    const void* (*asker)()=nullptr; // for whom the host's general copy function works
     void frame(){if(context){std::lock_guard hold(lock);++frames;}}
     // Commands the GPU has not finished yet are left out; the sums are scaled to the ones that are.
     void save(const std::filesystem::path& path){
@@ -246,7 +247,13 @@ template<int i>uintptr_t Commands::call(void* o,uintptr_t a,uintptr_t b,uintptr_
     if(!me.context)return real();
     struct Inside { bool& flag; Inside(bool& f):flag(f){flag=true;} ~Inside(){flag=false;} } nested(inside);
     if(!me.frequency)me.measureFrequency();
-    Pending p{me.describe(watched[i],a,b,c,f),me.query(),me.counts?nullptr:me.query(),0};
+    static const auto host=reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
+    static const auto size=reinterpret_cast<const IMAGE_NT_HEADERS*>(host+reinterpret_cast<const IMAGE_DOS_HEADER*>(host)->e_lfanew)->OptionalHeader.SizeOfImage;
+    const auto asked=me.asker?me.asker():nullptr;
+    const auto site=reinterpret_cast<uintptr_t>(asked?asked:_ReturnAddress())-host;
+    char at[24]{};
+    if(site<size)sprintf_s(at," at %zx",site); // which part of the host asked for it
+    Pending p{me.describe(watched[i],a,b,c,f)+at,me.query(),me.counts?nullptr:me.query(),0};
     if(!p.first || (!me.counts && !p.last))return real();
     if(me.counts)me.context->Begin(p.first.Get());else me.context->End(p.first.Get());
     const auto start=__rdtsc();

@@ -3,6 +3,8 @@
 #include "text.h"
 #include "tags.h"
 #include "models.h"
+#include "scripts.h"
+#include "shaders.h"
 #include "host.h"
 #include "plugin2.h"
 #include "settings.h"
@@ -54,7 +56,7 @@ struct BenchOptions { bool seed=true,recover=true,verify=false,clock=false,comma
 // A busy GPU can miss one deadline. Leave the GPU path only after three failures in a row.
 int sendFailures=0,drawFailures=0;
 bool persistent(int& count){return ++count>=3 || !bench.recover;}
-std::atomic<bool> gpuFigures{false},gpuTexts{false};
+std::atomic<bool> gpuFigures{false},gpuTexts{false},gpuStrokes{true};
 preview::FigurePainter painter;
 preview::TextPainter textPainter;
 struct Layout {
@@ -290,14 +292,20 @@ FigureBuffer** drawFigure(Figure* shape,FigureBuffer** out,void* scene,UINT w,UI
     const float width=w-2*offset,height=h-2*offset;
     float scale;
     memcpy(&scale,static_cast<const BYTE*>(shape->path)+0x10,sizeof scale);
+    // The host draws a line around a path that is smaller by its width.
+    const bool stroked=scale>0 && line*2<std::min(width*scale,height*scale);
     if(gpuFigures && width>0 && height>0 && w<=preview::FigurePainter::side && h<=preview::FigurePainter::side &&
-       !(scale>0 && (rounded || line*2<std::min(width*scale,height*scale)))){
+       !(scale>0 && rounded) && (!stroked || gpuStrokes)){
         preview::ComPtr<ID2D1PathGeometry> path;
         using Path=ID2D1PathGeometry**(*)(void*,ID2D1PathGeometry**,float,float,float,float);
-        reinterpret_cast<Path>(host::at<0x29ce30>())(shape->path,&path,offset,offset,width,height);
+        const float less=stroked?line/scale:0,from=less*.5f+offset;
+        reinterpret_cast<Path>(host::at<0x29ce30>())(shape->path,&path,from,from,width-less,height-less);
         preview::Outline outline(w,h,rgba);
-        if(path && SUCCEEDED(path->Simplify(D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES,nullptr,0.0625f,&outline))
-           && SUCCEEDED(outline.Close())){
+        preview::Stroke stroke;
+        ID2D1SimplifiedGeometrySink* sink=&outline;
+        if(stroked)sink=&stroke;
+        if(path && SUCCEEDED(path->Simplify(D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES,nullptr,0.0625f,sink))
+           && (stroked?stroke.sides(line*.5f,outline):SUCCEEDED(outline.Close()))){
             std::lock_guard lock(figureGate);
             auto allocate=[&]{
                 *out=newBuffer(w,h,DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -554,6 +562,48 @@ uint64_t preloadMovie(BYTE* movie,BYTE* context,uint64_t c,uint64_t d){
     memcpy(context+0x50,section,sizeof section);
     return result;
 }
+// An input plugin writes every picture of every movie into one buffer, and the host copies it from there to memory of
+// its own. Where the rows are the same, let the two trade their memory instead.
+std::atomic<bool> tradeReads{true};
+struct Memory { void* data; UINT capacity,used; };
+// When a movie has no picture to give, its plugin leaves the buffer as it is and the host shows the picture read
+// before. The traded memory holds an older one, so mark it, and bring that picture back if the marks are still there.
+struct LastRead {
+    std::mutex lock;
+    std::shared_ptr<void> picture;
+    static constexpr BYTE mark[16]{0x50,0x44,0xa7,0x1e,0x93,0x5b,0xc8,0x02,0xf1,0x6d,0x3a,0xb4,0x0f,0xe9,0x76,0x85};
+    static std::array<size_t,3> places(size_t bytes){return {0,bytes/2&~size_t(15),bytes-sizeof mark};}
+    static void set(void* data,size_t bytes){for(auto at:places(bytes))memcpy(static_cast<BYTE*>(data)+at,mark,sizeof mark);}
+    static bool untouched(const void* data,size_t bytes){
+        const auto all=places(bytes);
+        return std::all_of(all.begin(),all.end(),[&](size_t at){return !memcmp(static_cast<const BYTE*>(data)+at,mark,sizeof mark);});
+    }
+} lastRead;
+using ConvertPicture=void(*)(BYTE*,BYTE*,void*);
+ConvertPicture convertOriginal{};
+void convertPicture(BYTE* picture,BYTE* header,void* data){
+    if(_ReturnAddress()!=host::at<0x24b74c>() || !tradeReads)return convertOriginal(picture,header,data);
+    auto& read=*reinterpret_cast<Memory*>(header-0x10);
+    auto& own=*reinterpret_cast<Memory*>(picture+0x10);
+    const UINT height=field<UINT>(picture,4),stride=field<UINT>(picture,8),format=field<UINT>(picture,0xc);
+    const UINT width=field<UINT>(header,4),bits=field<USHORT>(header,0xe);
+    const UINT row=bits==16 && format==DXGI_FORMAT_YUY2?(width*2+3)&~3u:
+        bits==64 && (format==DXGI_FORMAT_R16G16B16A16_FLOAT || format==DXGI_FORMAT_R16G16B16A16_UNORM)?width*8:0;
+    const size_t bytes=size_t(row)*height;
+    std::lock_guard hold(lastRead.lock);
+    if(lastRead.picture && data==read.data && LastRead::untouched(data,read.used)){
+        const auto& before=*reinterpret_cast<const Memory*>(static_cast<BYTE*>(lastRead.picture.get())+0x10);
+        memcpy(data,before.data,std::min(before.used,read.used));
+    }
+    if(!row || row!=stride || data!=read.data || !own.data || bytes<64 || bytes>std::min(read.capacity,own.capacity))
+        return convertOriginal(picture,header,data);
+    std::swap(read.data,own.data);
+    std::swap(read.capacity,own.capacity);
+    LastRead::set(read.data,read.used);
+    // The host made the picture with make_shared, so its counts are just before it.
+    struct { void* picture; void* counts; } shared{picture,picture-0x10};
+    lastRead.picture=reinterpret_cast<const std::shared_ptr<void>&>(shared);
+}
 // Every decoded picture gets memory of its own. Blocks this big come straight from Windows, which has to
 // clear and map each page again. While playing, keep a few freed blocks and hand them out at the same size.
 using AlignedAlloc=void*(*)(size_t,size_t);
@@ -654,6 +704,16 @@ void output(BYTE* context,void* target,void* picture){
     outputOriginal(context,target,picture);
     whole.swap(shape);
 }
+// The pixel check fills what a partial copy leaves out, so that a read from there shows.
+void markUnset([[maybe_unused]] FigureBuffer* b){
+#ifdef PREVIEW_PIXEL_CHECK
+    Microsoft::WRL::ComPtr<ID3D11Device> device;
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> view;
+    const FLOAT magenta[4]{1,0,1,1};
+    hostContext()->GetDevice(&device);
+    if(SUCCEEDED(device->CreateRenderTargetView(b->texture,nullptr,&view)))hostContext()->ClearRenderTargetView(view.Get(),magenta);
+#endif
+}
 // For a blend mode the host copies the whole frame before each draw, and its shaders read from that copy only the
 // pixel they are about to write. Copy the part the picture lands on.
 std::atomic<bool> copyParts{true};
@@ -667,6 +727,13 @@ uint64_t drawObject(BYTE* effect,BYTE* context,BYTE* target,FigureBuffer* pictur
     drawing={reinterpret_cast<const float*>(field<BYTE*>(effect,0x20)+0x1030),field<void*>(context,0x118)?nullptr:picture};
     return objectOriginal(effect,context,target,picture);
 }
+using DrawInto=uint64_t(*)(BYTE*,void*,FigureBuffer*,FigureBuffer*,void*);
+DrawInto intoOriginal{};
+uint64_t drawInto(BYTE* effect,void* how,FigureBuffer* target,FigureBuffer* picture,void* shape){ // the same into a buffer
+    struct Restore { Landing prev; ~Restore(){drawing=prev;} } restore{drawing};
+    drawing={reinterpret_cast<const float*>(field<BYTE*>(effect,0x20)+0x1030),shape?nullptr:picture};
+    return intoOriginal(effect,how,target,picture,shape);
+}
 using CopyFrame=FigureBuffer**(*)(BYTE*,FigureBuffer**,uint64_t,double);
 CopyFrame frameOriginal{};
 FigureBuffer** copyFrame(BYTE* target,FigureBuffer** out,uint64_t asIs,double d){
@@ -675,6 +742,7 @@ FigureBuffer** copyFrame(BYTE* target,FigureBuffer** out,uint64_t asIs,double d)
     if(_ReturnAddress()!=host::at<0x1370c8>() || !copyParts || !drawing.picture || !(asIs&0xff) || field<UINT>(target,0x14)!=1 ||
        !preview::landing(drawing.matrix,drawing.picture->w,drawing.picture->h,w,h,area))return frameOriginal(target,out,asIs,d);
     *out=newBuffer(w,h,field<UINT>(field<BYTE*>(target),0x138));
+    markUnset(*out);
     if(area.left<area.right && area.top<area.bottom){
         const D3D11_BOX box{area.left,area.top,0,area.right,area.bottom,1};
         hostContext()->CopySubresourceRegion((*out)->texture,0,area.left,area.top,0,field<ID3D11Texture2D*>(target,0x20),0,&box);
@@ -697,14 +765,65 @@ void ownCopy(FigureBuffer* b){
     shares.leave(old);
     old->Release();
 }
+// In two places the host makes a buffer and at once fills it with CopyResource, on the context that it finds through
+// that buffer. Such a buffer comes with a context of ours that takes this one call instead.
+std::atomic<bool> lendCopies{true};
+struct Filling { FigureBuffer* buffer; void* service; preview::Area part; bool share; };
+thread_local Filling filling{};
+void STDMETHODCALLTYPE fill(void*,ID3D11Resource*,ID3D11Resource* from){
+    const auto f=std::exchange(filling,{});
+    const auto context=hostContext();
+    f.buffer->service=f.service;
+    if(!f.share){
+        const auto& a=f.part;
+        const D3D11_BOX box{a.left,a.top,0,a.right,a.bottom,1};
+        if(a.left<a.right && a.top<a.bottom)context->CopySubresourceRegion(f.buffer->texture,0,a.left,a.top,0,from,0,&box);
+        return;
+    }
+    // It is about to be read, and the host has just drawn it.
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> target;
+    Microsoft::WRL::ComPtr<ID3D11Resource> drawn;
+    context->OMGetRenderTargets(1,&target,nullptr);
+    if(target)target->GetResource(&drawn);
+    if(drawn.Get()==from)context->OMSetRenderTargets(0,nullptr,nullptr);
+    f.buffer->texture=static_cast<ID3D11Texture2D*>(from);
+    f.buffer->texture->GetDesc(&f.buffer->desc);
+    shares.add(f.buffer->texture);
+}
+void takeCopy(FigureBuffer* buffer,bool share,preview::Area part={}){
+    static const auto table=[]{std::array<void*,48> t{};t[47]=reinterpret_cast<void*>(&fill);return t;}(); // CopyResource
+    static const struct { void* const* table; } context{table.data()};
+    static const struct { BYTE pad[0x110]; const void* context; } service{{},&context};
+    filling={buffer,std::exchange(buffer->service,const_cast<void*>(static_cast<const void*>(&service))),part,share};
+}
+// Splitting a picture into objects copies it for each of them.
+using MakeBuffer=FigureBuffer*(*)(FigureBuffer*,UINT,UINT,double);
+MakeBuffer makeOriginal{};
+FigureBuffer* makeBuffer(FigureBuffer* at,UINT w,UINT h,double d){
+    if(_ReturnAddress()!=host::at<0x1b1b93>() || !shareStills || !lendCopies)return makeOriginal(at,w,h,d);
+    const auto made=makeOriginal(at,0,0,d); // without a texture
+    made->w=w;made->h=h;
+    takeCopy(made,true);
+    return made;
+}
 using CloneBuffer=FigureBuffer**(*)(FigureBuffer*,FigureBuffer**,double);
 CloneBuffer cloneOriginal{};
 using MakeView=void(*)(FigureBuffer*,void*,void*,void*);
 MakeView resourceOriginal{},targetOriginal{},accessOriginal{};
+thread_local const void* cloneSite{};
+const void* cloning(){return cloneSite;}
 FigureBuffer** cloneBuffer(FigureBuffer* from,FigureBuffer** out,double d){
     const auto site=_ReturnAddress();
+    struct Site { ~Site(){cloneSite=nullptr;} } done;
+    cloneSite=site;
     // A script that draws with a blend mode copies its target here and at once a second time in the same way.
-    if(site==host::at<0x137665>() && copyParts){*out=newBuffer(from->w,from->h,from->format);return out;}
+    if(site==host::at<0x137665>() && copyParts){
+        preview::Area part;
+        *out=newBuffer(from->w,from->h,from->format);
+        markUnset(*out);
+        if(lendCopies && drawing.picture && preview::landing(drawing.matrix,drawing.picture->w,drawing.picture->h,from->w,from->h,part))takeCopy(*out,false,part);
+        return out;
+    }
     if(site!=host::at<0x291ea>() || !shareStills || !from->texture)return cloneOriginal(from,out,d);
     if(!from->resource)reinterpret_cast<MakeView>(host::at<0x1f5510>())(from,nullptr,nullptr,nullptr);
     const auto made=static_cast<FigureBuffer*>(hostAlloc(sizeof(FigureBuffer)));
@@ -715,20 +834,120 @@ FigureBuffer** cloneBuffer(FigureBuffer* from,FigureBuffer** out,double d){
     *out=made;
     return out;
 }
+// A script's shader may read the picture that it draws to. The host has the target set by then and copies the whole
+// picture for reading. When the shader is going to replace every pixel, read the picture itself and draw to a new one.
+std::atomic<bool> tradeSources{true};
+struct ShaderBuffer { void* table; FigureBuffer* copy; FigureBuffer* buffer; };
+struct ScriptDraw { bool replaces; const void* shader; FigureBuffer* target; FigureBuffer* source; };
+thread_local ScriptDraw scriptDraw{};
+std::mutex shaderLock;
+std::unordered_map<const void*,bool> fullShaders; // by the host's shader object, set again whenever it is loaded
+using LoadShader=void(*)(void*,const void*,size_t);
+LoadShader loadShaderOriginal{};
+void loadShader(void* shader,const void* code,size_t size){
+    loadShaderOriginal(shader,code,size);
+    std::lock_guard hold(shaderLock);
+    fullShaders[shader]=preview::writesAll(code,size);
+}
+using FindShader=void*(*)(const char*);
+FindShader findShaderOriginal{};
+void* findShader(const char* name){return const_cast<void*>(scriptDraw.shader=findShaderOriginal(name));}
+using ScriptShader=int(*)(void*);
+ScriptShader scriptShaderOriginal{};
+int scriptShader(void* lua){ // obj.pixelshader(name,target,resources,constants,blend,sampler)
+    struct Restore { ScriptDraw prev; ~Restore(){scriptDraw=prev;} } restore{scriptDraw};
+    const auto api=*reinterpret_cast<BYTE* const*>(host::at<0x5c2f50>());
+    const int count=field<int(*)(void*)>(api,0x90)(lua);
+    const bool copies=count<5 || !strcmp(field<const char*(*)(void*,int,size_t*)>(api,0x10)(lua,5,nullptr),"copy");
+    scriptDraw={copies};
+    return scriptShaderOriginal(lua);
+}
+using SourceView=ID3D11ShaderResourceView*(*)(ShaderBuffer*,void*,void*,double);
+SourceView sourceViewOriginal{};
+ID3D11ShaderResourceView* sourceView(ShaderBuffer* self,void* x,void* y,double d){
+    const auto original=[&]{return sourceViewOriginal(self,x,y,d);};
+    const auto target=self->buffer;
+    auto& draw=scriptDraw;
+    if(!tradeSources || !draw.replaces || self->copy || !target || !target->texture)return original();
+    FigureBuffer* made;
+    if(draw.target==target){ // named once more
+        made=static_cast<FigureBuffer*>(hostAlloc(sizeof(FigureBuffer)));
+        *made=*draw.source;
+        made->target=nullptr;made->access=nullptr;
+        if(made->resource)made->resource->AddRef();
+        shares.add(made->texture);
+    }else{
+        {
+            std::lock_guard hold(shaderLock);
+            const auto found=fullShaders.find(draw.shader);
+            if(found==fullShaders.end() || !found->second)return original();
+        }
+        Microsoft::WRL::ComPtr<ID3D11RenderTargetView> view;
+        Microsoft::WRL::ComPtr<ID3D11Resource> drawn;
+        hostContext()->OMGetRenderTargets(1,&view,nullptr);
+        if(view)view->GetResource(&drawn);
+        if(drawn.Get()!=target->texture || shares.has(target->texture))return original();
+        made=newBuffer(target->w,target->h,target->format);
+        if(memcmp(&made->desc,&target->desc,sizeof made->desc))hostContext()->CopyResource(made->texture,target->texture);
+        else{
+            std::swap(made->texture,target->texture);
+            std::swap(made->target,target->target);
+            std::swap(made->resource,target->resource);
+            std::swap(made->access,target->access);
+            markUnset(target);
+            reinterpret_cast<void(*)(void*,FigureBuffer*,void*,void*)>(host::at<0x1ee000>())(target->service,target,nullptr,nullptr);
+            draw.target=target;draw.source=made;
+        }
+    }
+    self->copy=made;
+    if(!made->resource)reinterpret_cast<MakeView>(host::at<0x1f5510>())(made,nullptr,nullptr,nullptr);
+    return made->resource;
+}
+std::atomic<bool> keepRoom{true},roomy{false}; // roomy: while the host plays or saves
 using ReleaseTexture=uint64_t(*)(ID3D11Texture2D**,void*,double,double);
 ReleaseTexture releaseOriginal{};
 uint64_t releaseTexture(ID3D11Texture2D** at,void* b,double c,double d){
     if(!*at)return releaseOriginal(at,b,c,d);
     if(shares.leave(*at))return std::exchange(*at,nullptr)->Release();
-    if(!preview::views.on)return releaseOriginal(at,b,c,d);
+    if(!preview::views.on && !roomy)return releaseOriginal(at,b,c,d);
     // What the host's store of released textures does not take or drops for it is gone.
     const auto service=*reinterpret_cast<BYTE* const*>(host::at<0x5c2918>());
     const auto desc=field<D3D11_TEXTURE2D_DESC>(at,8);
     const auto before=field<uint64_t>(service,0x100);
     const auto result=releaseOriginal(at,b,c,d);
-    const auto gone=int64_t(before+uint64_t(desc.Width)*desc.Height*8-field<uint64_t>(service,0x100));
-    if(gone>0)preview::views.released(gone);
+    const auto gone=int64_t(before+preview::Room::bytes(desc)-field<uint64_t>(service,0x100));
+    if(gone>0 && preview::views.on)preview::views.released(gone);
+    if(roomy)preview::room.released(desc,gone>0,GetTickCount64());
     return result;
+}
+// Up to half of the video memory Windows grants the process. The setting itself stays as it is.
+uint64_t mostRoom(ID3D11DeviceContext* context){
+    using Microsoft::WRL::ComPtr;
+    ComPtr<ID3D11Device> device;ComPtr<IDXGIDevice> dxgi;ComPtr<IDXGIAdapter> adapter;ComPtr<IDXGIAdapter3> memory;
+    DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+    context->GetDevice(&device);
+    if(FAILED(device.As(&dxgi)) || FAILED(dxgi->GetAdapter(&adapter)) || FAILED(adapter.As(&memory)) ||
+       FAILED(memory->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&info)))return 0;
+    return info.Budget/2;
+}
+using CreateTexture=void(*)(ID3D11Texture2D**,const D3D11_TEXTURE2D_DESC*,const void*,double);
+CreateTexture createOriginal{};
+void createTexture(ID3D11Texture2D** at,const D3D11_TEXTURE2D_DESC* wanted,const void* data,double d){
+    const auto service=*reinterpret_cast<BYTE* const*>(host::at<0x5c2918>());
+    const auto desc=*wanted;
+    const auto before=field<uint64_t>(service,0x100);
+    createOriginal(at,wanted,data,d);
+    if(!roomy || field<uint64_t>(service,0x100)<before)return; // one was there
+    const auto more=preview::room.missed(desc,GetTickCount64());
+    if(!more)return;
+    std::atomic_ref limit(*reinterpret_cast<uint64_t*>(service+0xf8));
+    const auto now=limit.load();
+    if(now && now+more<=preview::room.most([]{return mostRoom(hostContext());},GetTickCount64()))limit=now+more;
+}
+void usualRoom(){
+    const auto service=*reinterpret_cast<BYTE* const*>(host::at<0x5c2918>());
+    preview::room.clear();
+    if(createOriginal && service)std::atomic_ref(*reinterpret_cast<uint64_t*>(service+0xf8))=uint64_t(std::max(field<int>(service,0x20),0))<<20;
 }
 void resourceView(FigureBuffer* b,void* x,void* y,void* z){
     preview::views.get(b->texture,&b->resource,[&](auto){resourceOriginal(b,x,y,z);});
@@ -754,6 +973,40 @@ using NamedPicture=FigureBuffer*(*)(void*,uint64_t,uint64_t);
 NamedPicture sourceOriginal{},resultOriginal{};
 FigureBuffer* sourcePicture(void* name,uint64_t a,uint64_t b){const auto p=sourceOriginal(name,a,b);ownCopy(p);return p;}
 FigureBuffer* resultPicture(void* name,uint64_t a,uint64_t b){const auto p=resultOriginal(name,a,b);ownCopy(p);return p;}
+// The host draws every rectangle from one vertex buffer per format and rewrites it with UpdateSubresource before each
+// draw. The GPU then stops until the draw before has read it. Discarding the old contents needs no wait.
+std::atomic<bool> freshVertices{true};
+struct Vertices { ID3D11Buffer* buffer; UINT count,stride; uint64_t topology; const void* data; };
+static_assert(offsetof(Vertices,data)==0x18);
+using SendVertices=void(*)(Vertices*);
+SendVertices positionsOriginal{},normalsOriginal{};
+bool sendVertices(Vertices* v,UINT stride){
+    const D3D11_BUFFER_DESC wanted{v->count*stride,D3D11_USAGE_DYNAMIC,D3D11_BIND_VERTEX_BUFFER,D3D11_CPU_ACCESS_WRITE,0,0};
+    if(v->buffer){
+        D3D11_BUFFER_DESC desc;
+        v->buffer->GetDesc(&desc);
+        const bool dynamic=desc.Usage==D3D11_USAGE_DYNAMIC;
+        if(dynamic && freshVertices && desc.ByteWidth==wanted.ByteWidth){
+            D3D11_MAPPED_SUBRESOURCE to;
+            if(SUCCEEDED(hostContext()->Map(v->buffer,0,D3D11_MAP_WRITE_DISCARD,0,&to))){
+                memcpy(to.pData,v->data,wanted.ByteWidth);
+                hostContext()->Unmap(v->buffer,0);
+                return true;
+            }
+        }
+        if(!dynamic && !freshVertices)return false;
+        std::exchange(v->buffer,nullptr)->Release(); // the host makes its own when there is none
+    }
+    if(!freshVertices)return false;
+    Microsoft::WRL::ComPtr<ID3D11Device> device;
+    hostContext()->GetDevice(&device);
+    const D3D11_SUBRESOURCE_DATA data{v->data};
+    if(FAILED(device->CreateBuffer(&wanted,&data,&v->buffer)))return false;
+    v->stride=stride;
+    return true;
+}
+void sendPositions(Vertices* v){if(!sendVertices(v,0x1c))positionsOriginal(v);}
+void sendNormals(Vertices* v){if(!sendVertices(v,0x28))normalsOriginal(v);}
 // The host shows each picture on time by polling the clock on the UI thread for up to 16 ms while it
 // holds the playback lock, which also keeps the render thread from queuing finished pictures.
 // Shrink that window to 1 ms and sleep through the rest without the lock.
@@ -1084,6 +1337,8 @@ uintptr_t displayFrame(void* target,void* image) {
     return ret;
 }
 std::atomic<bool> keepViews{true};
+using scriptsJit=preview::Scripts<0>;
+using scriptsLua=preview::Scripts<1>;
 // Benchmark only: key=value lines in PreviewBench.flag, applied when a playback starts.
 void loadBench(){
     std::ifstream f(csv.parent_path()/L"PreviewBench.flag");
@@ -1118,6 +1373,13 @@ void loadBench(){
         else if(key=="shares")shareStills=on;
         else if(key=="views")keepViews=on;
         else if(key=="pace")pace=on;
+        else if(key=="vertices")freshVertices=on;
+        else if(key=="room")keepRoom=on;
+        else if(key=="lend")lendCopies=on;
+        else if(key=="reads")tradeReads=on;
+        else if(key=="strokes")gpuStrokes=on;
+        else if(key=="sources")tradeSources=on;
+        else if(key=="scripts")scriptsJit::on=scriptsLua::on=on;
 #ifdef PREVIEW_PIXEL_CHECK
         else if(key=="verify")bench.verify=on;
 #endif
@@ -1135,6 +1397,8 @@ void onState(void*) {
     if(playing && (bench.commands || bench.counts))preview::commands.start(hostContext(),bench.counts,tscHz);
     watching=playing;
     preview::views.on=playing && keepViews && viewsReady;
+    roomy=keepRoom && createOriginal && editor->get_edit_state()!=EDIT_HANDLE::EDIT_STATE_EDIT;
+    if(!roomy)usualRoom();
     if(!playing && stats.requests) {
         previous=stats;
         if(!csv.empty()) {
@@ -1165,12 +1429,14 @@ void onState(void*) {
              <<stats.cameraClipped<<','<<stats.skippedPixels<<'\n';
         }
     }
+    preview::commands.asker=&cloning;
     if(!playing){
         preview::timeline.save(csv.parent_path()/"trace.csv");
         preview::commands.save(csv.parent_path()/"commands.csv");
         preview::views.clear();
         painter={};textPainter={};
         {std::lock_guard hold(movies.lock);movies.shown.clear();}
+        {std::lock_guard hold(lastRead.lock);lastRead.picture.reset();}
         {std::lock_guard hold(blocks.lock);blocks.clear();}
         models.clear(false);
         gpuClock.reset();
@@ -1229,6 +1495,8 @@ bool install() try {
         hook(0xbb670,searchTag,searchOriginal);
     if(same({0x1b9570},0xbb) && same({0x1b9930},0x40) && same({0x2913b0},0x102) && same({0x22ad0},0x40))
         hook(0x1b9570,preloadMovie,preloadOriginal);
+    if(same({0x24b5b0},0x1e9) && same({0x2b300},0x87) && same({0x1e6320},0x1c0) && same({0x22330}))
+        hook(0x1e6320,convertPicture,convertOriginal);
     if(same({0x2f98b0},0x90) && same({0x2b300},0x87)){
         hook(0x2f98cc,alignedAlloc,allocOriginal);
         hook(0x2f98b0,alignedFree,freeOriginal);
@@ -1256,7 +1524,19 @@ bool install() try {
     shareStills=viewsReady=sameBuffers;
     if(sameBuffers){
         hook(0x1f50a0,cloneBuffer,cloneOriginal);
+        lendCopies=sameDraw && same({0x1b11b0},0xbef) && same({0x1f4780},0xc3);
+        if(lendCopies){
+            hook(0x1f4780,makeBuffer,makeOriginal);
+            hook(0x137490,drawInto,intoOriginal);
+        }
         hook(0x200870,releaseTexture,releaseOriginal);
+        hook(0x2006b0,createTexture,createOriginal);
+        if(same({0x2717a0},0x496) && same({0x26dd40},0x8d) && same({0x1f1330},0x16f) && same({0x2726d0,0x1ee000})){
+            hook(0x1f1330,loadShader,loadShaderOriginal);
+            hook(0x2726d0,findShader,findShaderOriginal);
+            hook(0x2717a0,scriptShader,scriptShaderOriginal);
+            hook(0x26dd40,sourceView,sourceViewOriginal);
+        }
         hook(0x1f5510,resourceView,resourceOriginal);
         hook(0x1f55f0,targetView,targetOriginal);
         hook(0x1f56c0,accessView,accessOriginal);
@@ -1266,6 +1546,10 @@ bool install() try {
         hook(0x23ca10,sourcePicture,sourceOriginal);
         hook(0x23d680,resultPicture,resultOriginal);
     }
+    if(same({0x206920,0x139c70},0x5c)){
+        hook(0x206920,sendPositions,positionsOriginal);
+        hook(0x139c70,sendNormals,normalsOriginal);
+    }
     const bool sameWait=same({0x28ba70,0x28bbd8,0x28bc0c,0x28bc34,0x28bca2,0x28bd00,0x28be2e,0x2df918,0x2df920}) && same({0x4c6f98},8);
     waitTimer=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);
     if(sameWait && waitTimer)
@@ -1273,6 +1557,9 @@ bool install() try {
     g->enable();
     hooks=g.release();
     if(updateOriginal)setPollWindow(pollWindow,shortWindow);
+    // The host loads these later from the same place.
+    scriptsJit::install(LoadLibraryW((folder/L"luaJIT.dll").c_str()));
+    scriptsLua::install(LoadLibraryW((folder/L"lua.dll").c_str()));
     return true;
 } catch(...){return false;}
 fs::path settings;
@@ -1384,7 +1671,7 @@ void openSettings(HWND w,HINSTANCE module){
 }
 EXTERN_C __declspec(dllexport) DWORD RequiredVersion(){return 2012100;}
 EXTERN_C __declspec(dllexport) COMMON_PLUGIN_TABLE* GetCommonPluginTable(){
-    static COMMON_PLUGIN_TABLE info{L"PreviewDirect",L"PreviewDirect 0.15.0 プレビュー再生と入れ子シーンの高速化"};
+    static COMMON_PLUGIN_TABLE info{L"PreviewDirect",L"PreviewDirect 0.16.0 プレビュー再生と入れ子シーンの高速化"};
     return &info;
 }
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* handle){nsb::logger=handle;}
@@ -1398,6 +1685,7 @@ EXTERN_C __declspec(dllexport) void RegisterPlugin(HOST_APP_TABLE* host){
 EXTERN_C __declspec(dllexport) void UninitializePlugin(){
     if(updateOriginal)setPollWindow(shortWindow,pollWindow);
     if(nestedOff.empty())nsb::logFallbacks();
+    scriptsJit::remove();scriptsLua::remove();
     if(hooks && hooks->close()){delete hooks;hooks=nullptr;}
     models.clear(true);
     if(hooks){

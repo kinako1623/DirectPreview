@@ -86,4 +86,40 @@ private:
     }
 };
 inline Views views;
+// The host keeps released textures for reuse up to the size in its options, 512 MB at first, and drops the oldest.
+// When a frame needs more than that, every texture is gone just before the next frame asks for it. Tells how much
+// room was missing: the size of each texture that had to be made although one like it was released a moment ago.
+class Room {
+public:
+    static constexpr uint64_t moment=250; // ms, some frames even at 20 fps
+    static uint64_t bytes(const D3D11_TEXTURE2D_DESC& d){return uint64_t(d.Width)*d.Height*8;} // as the host counts
+    void released(const D3D11_TEXTURE2D_DESC& d,bool dropped,uint64_t now){
+        std::lock_guard hold(lock);
+        if(dropped)lastDrop=now;
+        if(seen.size()>=4096)seen.clear();
+        seen[key(d)]=now;
+    }
+    uint64_t missed(const D3D11_TEXTURE2D_DESC& d,uint64_t now){
+        std::lock_guard hold(lock);
+        const auto found=seen.find(key(d));
+        return lastDrop && now-lastDrop<=moment && found!=seen.end() && now-found->second<=moment?bytes(d):0;
+    }
+    template<class Ask>uint64_t most(Ask ask,uint64_t now){ // asks once a second
+        std::lock_guard hold(lock);
+        if(!limit || now-asked>=1000){limit=ask();asked=now;}
+        return limit;
+    }
+    void clear(){std::lock_guard hold(lock);seen.clear();lastDrop=limit=0;}
+private:
+    std::mutex lock;
+    std::unordered_map<uint64_t,uint64_t> seen;
+    uint64_t lastDrop=0,limit=0,asked=0;
+    static uint64_t key(const D3D11_TEXTURE2D_DESC& d){
+        uint64_t hash=0xcbf29ce484222325;
+        for(UINT v:{d.Width,d.Height,d.MipLevels,d.ArraySize,UINT(d.Format),d.SampleDesc.Count,UINT(d.Usage),d.BindFlags,d.MiscFlags})
+            hash=(hash^v)*0x100000001b3;
+        return hash;
+    }
+};
+inline Room room;
 }

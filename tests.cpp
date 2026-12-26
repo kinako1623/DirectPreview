@@ -3,6 +3,10 @@
 #include "text.h"
 #include "tags.h"
 #include "models.h"
+#include "scripts.h"
+#include "shaders.h"
+#include <d3dcompiler.h>
+#pragma comment(lib,"d3dcompiler")
 #include "host.h"
 #include <filesystem>
 #include <dwrite.h>
@@ -298,6 +302,54 @@ void testTextures(ID3D11Device* dev){
     assert(!kept.size() && references(t.Get())==1);
     puts("PASS: shared pictures and kept views are let go with their texture");
 }
+// A frame of 10 textures of 8 MB in the host's kind of store: least recently used goes first.
+void testRoom(){
+    for(const bool same:{true,false}){
+        Room needed;
+        std::vector<D3D11_TEXTURE2D_DESC> store;
+        uint64_t limit=40<<20,made=0,now=1000;
+        for(UINT frame=0;frame<30;frame++,now+=33){
+            made=0;
+            for(UINT i=0;i<10;i++){
+                const D3D11_TEXTURE2D_DESC d{1024,same?1024+i:2000+frame*10+i,1,1,DXGI_FORMAT_R16G16B16A16_FLOAT,{1,0}};
+                const auto found=std::find_if(store.begin(),store.end(),[&](auto& e){return e.Height==d.Height;});
+                if(found!=store.end())store.erase(found);
+                else{++made;limit+=needed.missed(d,now);}
+                store.push_back(d);
+                bool dropped=false;
+                for(;;){
+                    uint64_t used=0;
+                    for(auto& e:store)used+=Room::bytes(e);
+                    if(used<=limit)break;
+                    store.erase(store.begin());dropped=true;
+                }
+                needed.released(d,dropped,now);
+            }
+        }
+        // Sizes that come back are kept in no more room than they need. Sizes that never do get none.
+        assert(same?!made && limit<=(90<<20):limit==(40<<20));
+    }
+    puts("PASS: the store of textures grows only by what comes back");
+}
+// Only a shader that replaces the whole pixel may draw to a picture with unknown contents.
+void testShaders(){
+    const auto all=[](const char* text,const char* profile="ps_5_0"){
+        ComPtr<ID3DBlob> code,errors;
+        assert(SUCCEEDED(D3DCompile(text,strlen(text),nullptr,nullptr,nullptr,"m",profile,0,0,&code,&errors)));
+        assert(!writesAll(code->GetBufferPointer(),40));
+        return writesAll(code->GetBufferPointer(),code->GetBufferSize());
+    };
+    assert(all("Texture2D t;float4 m(float4 p:SV_Position):SV_Target{return t[uint2(p.xy)]*2;}"));
+    assert(all("Texture2D t;float4 m(float4 p:SV_Position):SV_Target{if(p.x<9)return 0;return t[uint2(p.yx)];}","ps_4_0"));
+    assert(!all("Texture2D t;float4 m(float4 p:SV_Position):SV_Target{float4 c=t[uint2(p.xy)];clip(c.a-.5);return c;}"));
+    assert(!all("float4 m(float4 p:SV_Position):SV_Target{if(p.x<9)discard;return 1;}"));
+    assert(!all("float3 m(float4 p:SV_Position):SV_Target{return 1;}"));
+    assert(!all("struct O{float4 a:SV_Target;uint b:SV_Coverage;};O m(float4 p:SV_Position){O o;o.a=1;o.b=p.x<9;return o;}"));
+    assert(!all("struct O{float4 a:SV_Target0;float4 b:SV_Target1;};O m(float4 p:SV_Position){O o;o.a=o.b=1;return o;}"));
+    assert(!all("float4 m(uint i:SV_VertexID):SV_Position{return i;}","vs_5_0"));
+    assert(!writesAll(nullptr,0));
+    puts("PASS: shaders that leave pixels or channels alone are told apart");
+}
 void testFigures(ID3D11Device* dev){
     FigurePainter painter;
     ComPtr<ID3D11DeviceContext> dc;
@@ -412,6 +464,34 @@ void testFigures(ID3D11Device* dev){
     assert(!allocated);
     puts("PASS: direct UAV, copy fallback and excessive work rejected before output allocation");
     puts("PASS: GPU coverage, fresh color, adaptive target, CS state restoration and fallback");
+    // A line of 2 around a square, and lines that the two sides cannot describe.
+    const auto line=[&](std::vector<D2D1_POINT_2F> p,float width,Outline& out){
+        Stroke s;
+        s.BeginFigure(p[0],D2D1_FIGURE_BEGIN_FILLED);
+        s.AddLines(p.data()+1,UINT(p.size()-1));
+        s.EndFigure(D2D1_FIGURE_END_CLOSED);
+        return s.sides(width/2,out);
+    };
+    for(const bool backwards:{false,true}){
+        Outline ring(9,9,color);
+        std::vector<D2D1_POINT_2F> square{{2,2},{7,2},{7,7},{2,7},{2,2}};
+        if(backwards)std::reverse(square.begin(),square.end());
+        assert(line(square,2,ring) && painter.paint(dc.Get(),ring.data));
+        const D3D11_BOX box{0,0,0,9,9,1};
+        dc->CopySubresourceRegion(stage.Get(),0,0,0,0,painter.target.Get(),0,&box);
+        D3D11_MAPPED_SUBRESOURCE m{};
+        assert(SUCCEEDED(dc->Map(stage.Get(),0,D3D11_MAP_READ,0,&m)));
+        for(int y=0;y<9;y++)for(int x=0;x<9;x++){
+            const auto p=reinterpret_cast<const WORD*>(static_cast<BYTE*>(m.pData)+y*m.RowPitch)+4*x;
+            const bool in=x>=1 && x<8 && y>=1 && y<8,hole=x>=3 && x<6 && y>=3 && y<6;
+            assert(p[3]==(in && !hole?0x3c00:0));
+        }
+        dc->Unmap(stage.Get(),0);
+    }
+    Outline none(9,9,color);
+    assert(!line({{0,0},{8,0},{4,.2f}},1,none));                 // too sharp
+    assert(!line({{2,2},{3,2},{3,7},{2,7}},4,none));             // wider than the shape
+    puts("PASS: a line is painted between its two sides");
 }
 void testTexts(ID3D11Device* dev){
     constexpr UINT size=64;
@@ -714,6 +794,53 @@ void testBuilds(){
     }
     printf("%s: %d AviUtl2 builds resolved, %d older ones refused\n",supported?"PASS":"SKIP",supported,refused);
 }
+// A script kept in parsed form has to do what a freshly parsed one does.
+void testScripts(){
+    using preview::lua_State;
+    using Kept=preview::Scripts<0>;
+    const auto m=LoadLibraryW(L"..\\PreviewTrial\\luaJIT.dll");
+    if(!m){puts("SKIP: no luaJIT.dll in PreviewTrial");return;}
+    const auto f=[&]<class T>(T*& to,const char* name){to=reinterpret_cast<T*>(GetProcAddress(m,name));assert(to);};
+    lua_State*(*open)();void(*libs)(lua_State*);int(*pcall)(lua_State*,int,int,int);const char*(*str)(lua_State*,int,size_t*);void(*top)(lua_State*,int);void(*close)(lua_State*);
+    f(open,"luaL_newstate");f(libs,"luaL_openlibs");f(pcall,"lua_pcall");f(str,"lua_tolstring");f(top,"lua_settop");f(close,"lua_close");f(Kept::loadOriginal,"luaL_loadstring");
+    assert(Kept::lua.open(m));
+    const auto run=[&](lua_State* L,const std::string& s,bool keep){
+        top(L,0);
+        std::string out=(keep?Kept::get(L,s.c_str()):Kept::loadOriginal(L,s.c_str()))?"parse ":pcall(L,0,1,0)?"run ":"ok ";
+        const auto r=str(L,-1,nullptr);
+        return out+(r?r:"nil");
+    };
+    const auto settings=[](int i){
+        char s[200];
+        sprintf_s(s,"local a=%f;local t=\"x;\\\"%d\";local on=%s;local b=%f;",i*.37-1,0,i%2?"true":"false",1e6/(i+3));
+        return std::string(s);
+    };
+    const char* scripts[]={
+        "return a..'|'..t..'|'..tostring(on)..'|'..b..'|'..select('#',...)",
+        "a=a+1 local list={1,2,{3}} list[3][1]=list[3][1]+a return list[3][1]..#t",
+        "count=(count or 0)+1 return count..','..a",
+        "local up=0 local function g() up=up+1 return up end g() return g()+b",
+        "local print=print setfenv(1,{tostring=tostring}) return tostring(a)..tostring(math)",
+        "\n\nerror('at '..a)","\n return nothing.here","return a b c",
+        "local s=0 for i=1,300 do s=s+math.sin(i*a)*b end return string.format('%.17g',s)",
+    };
+    const auto L=open(),R=open();
+    libs(L);libs(R);
+    for(auto script:scripts)for(int i=0;i<200;i++){
+        const auto s=settings(i)+script;
+        auto x=run(L,s,true),y=run(R,s,false);
+        if(x!=y){ // a message names its source by the first line, which has the settings of the first time
+            const auto line=[](const std::string& e){return e.substr(std::min(e.find("...\"]"),e.size()));};
+            assert(x.starts_with("run ") && line(x)==line(y));
+        }
+    }
+    assert(Kept::reused>1500 && Kept::parsed<250); // the one that does not parse is tried every time
+    assert(run(L,"local a=1.0;local a=2.0;return a",true)==run(R,"local a=1.0;local a=2.0;return a",false));
+    Kept::forget(L);close(L);
+    for(int i=0;i<600;i++)for(int j=0;j<2;j++){const auto s="local a=1.5;return a+"+std::to_string(i);assert(run(R,s,true)==run(R,s,false));} // more than are kept
+    Kept::forget(R);close(R);
+    puts("PASS: scripts run from their parsed form with the settings of each time");
+}
 // The benchmark's own instruments: they must see every command, leave the context as it was and follow the GPU.
 void testTrace(ID3D11Device* dev){
     namespace fs=std::filesystem;
@@ -766,6 +893,9 @@ int main(){
     testOutlines();
     testVisibility();
     testLanding();
+    testScripts();
+    testRoom();
+    testShaders();
     ComPtr<ID3D11Device> dev;
     assert(SUCCEEDED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&dev,nullptr,nullptr)));
     testQueue(dev.Get());
