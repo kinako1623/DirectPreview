@@ -1,4 +1,4 @@
-"""Proxy-Heavy at several MultiSampleCount values, without the plugin and with PreviewDirect (proxy off).
+"""Proxy-Heavy at several MultiSampleCount values, without the plugin and with PreviewDirect.
 Restores the original aviutl2.ini value afterwards."""
 import json, os, re, shutil, sys
 import bench
@@ -13,7 +13,7 @@ with open(INI, encoding="utf-8") as f:
 match = re.search(r"^MultiSampleCount=(\d+)$", original, re.M)
 assert match, "MultiSampleCount not found in aviutl2.ini"
 out = {"original": match.group(1)}
-plays = [{"label": f"run{i}", "options": {"proxy": 0}} for i in range(1, 4)]
+plays = [{"label": f"run{i}", "options": {}} for i in range(1, 4)]
 try:
     for count in counts:
         with open(INI, "w", encoding="utf-8") as f:

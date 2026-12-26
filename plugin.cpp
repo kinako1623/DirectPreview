@@ -1,15 +1,21 @@
 #include "present.h"
 #include "figures.h"
-#include "hooks.h"
-#include "compatibility.h"
+#include "text.h"
+#include "tags.h"
+#include "models.h"
+#include "host.h"
 #include "plugin2.h"
+#include <dwrite_2.h>
 #include <intrin.h>
 #include <atomic>
 #include <chrono>
 #include <fstream>
 #include <mutex>
 #include <optional>
+#include <regex>
 #include <filesystem>
+#include <unordered_map>
+#include <unordered_set>
 namespace {
 namespace fs=std::filesystem;
 using Clock=std::chrono::steady_clock;
@@ -23,13 +29,11 @@ using Read=uintptr_t(*)(void*,Source*);
 using Display=uintptr_t(*)(void*,void*);
 Read readOriginal{};
 Display displayOriginal{};
-const auto base=reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr));
+const auto base=host::base;
 avihook::Group* hooks{};
 std::atomic<bool> direct{true};
-// Off by default: replayed frames can hide changes the host can't report, such as scripts and external files.
-std::atomic<bool> proxyEnabled{false};
 std::mutex gate;
-// Submitting a figure uses the host context. Presentation uses a separate
+// Submitting a figure or a text uses the host context. Presentation uses a separate
 // device and must not wait for a figure to get a texture from the host.
 std::mutex figureGate;
 preview::Queue queue;
@@ -37,12 +41,13 @@ preview::Screen screen;
 bool ready=false,failed=false,layoutKnown=false,preload=false,remembered=false;
 int failure=0;
 // Switches read from PreviewBench.flag at each playback, for A/B runs in one build.
-struct BenchOptions { bool seed=true,recover=true,verify=false; } bench;
+struct BenchOptions { bool seed=true,recover=true,verify=false,clock=false; } bench;
 // A busy GPU can miss one deadline. Leave the GPU path only after three failures in a row.
 int sendFailures=0,drawFailures=0;
 bool persistent(int& count){return ++count>=3 || !bench.recover;}
-std::atomic<bool> gpuFigures{false};
+std::atomic<bool> gpuFigures{false},gpuTexts{false};
 preview::FigurePainter painter;
+preview::TextPainter textPainter;
 struct Layout {
     HWND window;
     preview::Rect box;
@@ -77,10 +82,11 @@ bool fitted(){
 struct Counts {
     uint64_t requests=0,scaled=0,displayed=0,bytes=0;
     UINT storedW=0,storedH=0,resizes=0,centered=0;
-    UINT jobs=0,hits=0,used=0,created=0;
     UINT draws=0,shaderDraws=0,culled=0,clipped=0,cameraCulled=0,cameraClipped=0;
     uint64_t skippedPixels=0;
-    double renderMs=0;
+    UINT texts=0,mixedTexts=0;
+    // Benchmark only: how unevenly the pictures were shown.
+    double drift=0,longest=0;
     UINT format=0;
     uint64_t seeded=0,dropped=0,gpuFrames=0;
     double gpuMs=0;
@@ -101,6 +107,7 @@ struct Counts {
 };
 Counts stats,previous;
 std::atomic<bool> watching{};
+double frameMs=0;
 fs::path csv;
 EDIT_HANDLE* editor{};
 // Only the standard player's video task has this callback in the checked host.
@@ -114,13 +121,7 @@ struct VideoTask {
 static_assert(offsetof(VideoTask,callback)==0x58);
 using RenderTask=void(*)(VideoTask*);
 RenderTask renderOriginal{};
-struct RenderTag {
-    int number=-1;
-    uint64_t generation{};
-};
-RenderTag rendering;
-thread_local Source proxySource{};
-// AviUtl2 2.1.22. Only the vector branch of the built-in figure loader draws once per call.
+// Only the vector branch of the built-in figure loader draws once per call.
 struct Figure {
     BYTE pad[0x20];
     void* path;
@@ -149,7 +150,7 @@ thread_local FigureInput input{};
 FigureBuffer** loadFigure(void* self,FigureBuffer** out,void* ctx){
     struct Restore { FigureInput prev; ~Restore(){input=prev;} } restore{input};
     input={};
-    if(_ReturnAddress()==base+0x294b6e && ctx){
+    if(_ReturnAddress()==host::at<0x294b6e>() && ctx){
         // The play event can arrive while the host is already drawing the
         // first frame. Finish an in-progress native pass in the same mode.
         struct Pass {
@@ -168,12 +169,12 @@ bool plainNumber(const BYTE* item){
     auto motion=field<const BYTE*>(item,0x68);
     if(!motion || (field<UINT>(item,0xc0)&8))return false;
     auto vt=field<const BYTE*>(motion);
-    return vt==base+0x4a3a00 || vt==base+0x4a3a70 || vt==base+0x4a45d8;
+    return vt==host::at<0x4a3a00>() || vt==host::at<0x4a3a70>() || vt==host::at<0x4a45d8>();
 }
 preview::Visibility figureVisibility(void* scene,UINT w,UINT h,preview::Crop& crop,bool& camera){
     constexpr auto full=preview::Visibility::full;
     auto ctx=input.ctx;
-    if(!ctx || field<void*>(ctx)!=scene || !input.effect || field<void*>(input.effect)!=base+0x4a9f68)return full;
+    if(!ctx || field<void*>(ctx)!=scene || !input.effect || field<void*>(input.effect)!=host::at<0x4a9f68>())return full;
     // Only a single layer with a standard output and a known target.
     // A group, a deformation, a secondary pass or a light may need pixels
     // that are outside the view at the time the source is drawn.
@@ -191,24 +192,24 @@ preview::Visibility figureVisibility(void* scene,UINT w,UINT h,preview::Crop& cr
         auto effects=field<BYTE*>(cam,0x18);
         if(!effects || effects==field<BYTE*>(cam,0x20))return full;
         auto effect=field<BYTE*>(effects);
-        if(!effect || field<void*>(effect)!=base+0x4a5e08 || field<float>(effect,0x17a0)!=0)return full;
+        if(!effect || field<void*>(effect)!=host::at<0x4a5e08>() || field<float>(effect,0x17a0)!=0)return full;
         camera=true;
     }
     auto begin=field<BYTE*>(obj,0x18),end=field<BYTE*>(obj,0x20);
     auto bytes=uintptr_t(end)-uintptr_t(begin);
     if(!begin || bytes<32 || bytes>16*256 || bytes%16 || field<void*>(begin)!=input.effect)return full;
     auto output=field<BYTE*>(begin,16);
-    if(!output || field<void*>(output)!=base+0x4a6390 || field<int>(output,0x1108))return full;
+    if(!output || field<void*>(output)!=host::at<0x4a6390>() || field<int>(output,0x1108))return full;
     bool flipX=false,flipY=false;
     for(auto p=begin+32;p!=end;p+=16){
         auto effect=field<BYTE*>(p);
         if(!effect)return full;
         if(field<BYTE>(effect,0x5a))continue;
         auto vt=field<void*>(effect);
-        if(vt==base+0x4a46b8){
+        if(vt==host::at<0x4a46b8>()){
             flipX^=field<BYTE>(effect,0xe8)!=0;
             flipY^=field<BYTE>(effect,0xa8)!=0;
-        }else if(vt==base+0x4a8278){
+        }else if(vt==host::at<0x4a8278>()){
             for(UINT pos:{0x78u,0x1b0u,0x2e8u,0x420u,0x558u,0x690u})
                 if(!plainNumber(effect+pos))return full;
         }else return full;
@@ -220,8 +221,8 @@ preview::Visibility figureVisibility(void* scene,UINT w,UINT h,preview::Crop& cr
     alignas(32) preview::Matrix world{},projection{};
     using Output=void*(*)(void*,void*,void*,void*);
     using MakeMatrix=void*(*)(void*,preview::Matrix*);
-    reinterpret_cast<Output>(base+0x139ea0)(output,view,ctx,nullptr);
-    auto release=reinterpret_cast<void(*)(void*)>(base+0x12d920);
+    reinterpret_cast<Output>(host::at<0x139ea0>())(output,view,ctx,nullptr);
+    auto release=reinterpret_cast<void(*)(void*)>(host::at<0x12d920>());
     // In the common 2D case, accept a fully visible rectangle without
     // constructing either matrix. Only the full projection may reject it.
     if(!camera && field<float>(view,8)==0 && field<float>(view,12)==0 &&
@@ -232,17 +233,17 @@ preview::Visibility figureVisibility(void* scene,UINT w,UINT h,preview::Crop& cr
         release(view);
         return full;
     }
-    reinterpret_cast<MakeMatrix>(base+0x2923a0)(view,&world);
-    reinterpret_cast<MakeMatrix>(base+0x292560)(view,&projection);
+    reinterpret_cast<MakeMatrix>(host::at<0x2923a0>())(view,&world);
+    reinterpret_cast<MakeMatrix>(host::at<0x292560>())(view,&projection);
     release(view);
     return preview::visiblePart(world,projection,w,h,flipX,flipY,crop);
 }
 FigureBuffer** drawFigure(Figure* shape,FigureBuffer** out,void* scene,UINT w,UINT h,
                           const float* rgba,float line,BYTE rounded,UINT format){
     auto original=[&]{return drawOriginal(shape,out,scene,w,h,rgba,line,rounded,format);};
-    if(_ReturnAddress()!=base+0x29b9cf || !watching || !direct || input.keepNative || !shape || !out || !rgba ||
+    if(_ReturnAddress()!=host::at<0x29b9cf>() || !watching || !direct || input.keepNative || !shape || !out || !rgba ||
        !w || !h || w>16384 || h>16384 || format || shape->kind==1)return original();
-    auto service=*reinterpret_cast<BYTE* const*>(base+0x5c2918);
+    auto service=*reinterpret_cast<BYTE* const*>(host::at<0x5c2918>());
     if(!service || *reinterpret_cast<UINT*>(service+0x138)!=DXGI_FORMAT_R16G16B16A16_FLOAT)return original();
     auto dc=*reinterpret_cast<ID3D11DeviceContext**>(service+0x110);
     if(!dc)return original();
@@ -273,15 +274,15 @@ FigureBuffer** drawFigure(Figure* shape,FigureBuffer** out,void* scene,UINT w,UI
        !(scale>0 && (rounded || line*2<std::min(width*scale,height*scale)))){
         preview::ComPtr<ID2D1PathGeometry> path;
         using Path=ID2D1PathGeometry**(*)(void*,ID2D1PathGeometry**,float,float,float,float);
-        reinterpret_cast<Path>(base+0x29ce30)(shape->path,&path,offset,offset,width,height);
+        reinterpret_cast<Path>(host::at<0x29ce30>())(shape->path,&path,offset,offset,width,height);
         preview::Outline outline(w,h,rgba);
         if(path && SUCCEEDED(path->Simplify(D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES,nullptr,0.0625f,&outline))
            && SUCCEEDED(outline.Close())){
             std::lock_guard lock(figureGate);
             auto allocate=[&]{
-                auto memory=reinterpret_cast<void*(*)(size_t)>(base+0x2eb4c4)(sizeof(FigureBuffer));
+                auto memory=reinterpret_cast<void*(*)(size_t)>(host::at<0x2eb4c4>())(sizeof(FigureBuffer));
                 memset(memory,0,sizeof(FigureBuffer));
-                auto make=reinterpret_cast<FigureBuffer*(*)(void*,UINT,UINT,UINT)>(base+0x1f4850);
+                auto make=reinterpret_cast<FigureBuffer*(*)(void*,UINT,UINT,UINT)>(host::at<0x1f4850>());
                 *out=make(memory,w,h,DXGI_FORMAT_R16G16B16A16_FLOAT);
                 return (*out)->texture;
             };
@@ -305,12 +306,384 @@ FigureBuffer** drawFigure(Figure* shape,FigureBuffer** out,void* scene,UINT w,UI
     if(watching)++stats.draws;
     return result;
 }
-void clearProxies(void*){
-    std::scoped_lock lock(gate,figureGate);
-    rendering={};
-    painter={};
-    queue.invalidate();
-    if(!watching)queue.finish();
+// The host widens every glyph outline with Direct2D on the CPU and opens and flushes a target per text
+// object. While a text is laid out here its outlines go to TextPainter instead. Direct2D opens on the same
+// picture only if something else comes up (emoji, images, strikethrough, a sharp outline) and draws the rest.
+struct Canvas { ID2D1Bitmap1* bitmap; ID2D1DeviceContext* dc; };
+struct TextPass;
+thread_local TextPass* textPass{};
+void watchOutlines(ID2D1Factory* factory);
+struct TextPass {
+    FigureBuffer* out;
+    Canvas canvas{};
+    preview::ComPtr<ID2D1Multithread> guard;
+    std::unique_lock<std::mutex> lock{figureGate,std::defer_lock};
+    bool native=false;
+    explicit TextPass(FigureBuffer* target):out(target){
+        canvas.dc=field<ID2D1DeviceContext*>(field<void*>(host::at<0x5c2918>()),0x120);
+        const auto factory=field<ID2D1Factory*>(field<void*>(host::at<0x5c2808>()),0x158);
+        factory->QueryInterface(IID_PPV_ARGS(&guard));
+        // Direct2D's lock first: the UI thread can hold it, but never asks for it under figureGate.
+        guard->Enter();
+        lock.lock();
+        watchOutlines(factory);
+        if(watching && textPainter.begin(out->texture))textPass=this;
+    }
+    void open(){
+        if(native)return;
+        textPainter.flush();
+        reinterpret_cast<Canvas*(*)(Canvas*,FigureBuffer*)>(host::at<0x1ebc40>())(&canvas,out);
+        canvas.dc->SetTarget(canvas.bitmap);
+        canvas.dc->BeginDraw();
+        native=true;
+    }
+    // Also runs if the host throws, like its own cleanup.
+    ~TextPass(){
+        textPass=nullptr;
+        if(native)canvas.dc->EndDraw();
+        else textPainter.flush();
+        if(canvas.bitmap){canvas.dc->SetTarget(nullptr);canvas.bitmap->Release();}
+        guard->Leave();
+    }
+};
+using RenderText=void(*)(BYTE*,FigureBuffer*);
+RenderText textOriginal{};
+void renderText(BYTE* text,FigureBuffer* out){
+    const auto site=_ReturnAddress();
+    // All three callers have just cleared the picture: a text, one split into characters and a script.
+    if((site!=host::at<0x1bbb07>() && site!=host::at<0x1bca06>() && site!=host::at<0x27a359>()) || !gpuTexts || !watching || !direct ||
+       !out->texture || !field<int>(text,0x1bc))return textOriginal(text,out);
+    {
+        TextPass pass(out);
+        if(textPass){
+            reinterpret_cast<void(*)(BYTE*,Canvas*)>(host::at<0x1f8100>())(text,&pass.canvas);
+            ++stats.texts;
+            stats.mixedTexts+=pass.native;
+            return;
+        }
+    }
+    textOriginal(text,out);
+}
+D2D1_COLOR_F brushColor(ID2D1Brush* brush){
+    if(!brush)return {};
+    auto c=static_cast<ID2D1SolidColorBrush*>(brush)->GetColor(); // the host makes no other kind for text
+    c.a*=brush->GetOpacity();
+    return c;
+}
+// The host asks Direct2D for an empty geometry per glyph, lets DirectWrite fill it, draws it and drops it.
+// Hand it ours at that one call instead.
+preview::GlyphOutline glyphOutline; // under figureGate, like the painter
+std::atomic<bool> directOutlines{true};
+bool knownOutlineCall=false;
+using CreatePath=HRESULT(STDMETHODCALLTYPE*)(ID2D1Factory*,ID2D1PathGeometry**);
+CreatePath createPathOriginal{};
+HRESULT STDMETHODCALLTYPE createPath(ID2D1Factory* factory,ID2D1PathGeometry** out){
+    if(_ReturnAddress()!=host::at<0x1f8da6>() || !textPass || textPass->native || !directOutlines)return createPathOriginal(factory,out);
+    *out=&glyphOutline;
+    return S_OK;
+}
+void watchOutlines(ID2D1Factory* factory){
+    if(createPathOriginal || !knownOutlineCall)return;
+    auto slot=*reinterpret_cast<CreatePath**>(factory)+10; // ID2D1Factory::CreatePathGeometry
+    DWORD old{};
+    if(!VirtualProtect(slot,sizeof *slot,PAGE_READWRITE,&old))return;
+    createPathOriginal=*slot;
+    InterlockedExchangePointer(reinterpret_cast<void**>(slot),reinterpret_cast<void*>(createPath));
+    VirtualProtect(slot,sizeof *slot,old,&old);
+}
+using DrawOutline=void(*)(Canvas*,ID2D1Geometry*,ID2D1Brush*,float,float,ID2D1Brush*,float,ID2D1StrokeStyle*,const D2D1_MATRIX_3X2_F*);
+DrawOutline outlineOriginal{};
+void drawOutline(Canvas* canvas,ID2D1Geometry* shape,ID2D1Brush* fill,float x,float y,
+                 ID2D1Brush* line,float width,ID2D1StrokeStyle* style,const D2D1_MATRIX_3X2_F* transform){
+    const bool ours=shape==&glyphOutline;
+    if(textPass && !textPass->native){
+        if(!(width>0))line=nullptr;
+        D2D1_MATRIX_3X2_F m{1,0,0,1,0,0};
+        if(transform)m=*transform;
+        m._31+=x;m._32+=y;
+        preview::ComPtr<ID2D1PathGeometry> path;
+        const bool round=!line || (style && style->GetLineJoin()==D2D1_LINE_JOIN_ROUND && style->GetDashStyle()==D2D1_DASH_STYLE_SOLID);
+        if(round && (ours?textPainter.draw(glyphOutline,m,brushColor(fill),brushColor(line),line?width:0):
+                     SUCCEEDED(shape->QueryInterface(IID_PPV_ARGS(&path))) &&
+                     textPainter.draw(path.Get(),m,brushColor(fill),brushColor(line),line?width:0)))return;
+        textPass->open();
+    }
+    preview::ComPtr<ID2D1PathGeometry> real;
+    if(ours){
+        if(FAILED(createPathOriginal(field<ID2D1Factory*>(field<void*>(host::at<0x5c2808>()),0x158),&real)) || !glyphOutline.copyTo(real.Get()))return;
+        shape=real.Get();
+    }
+    outlineOriginal(canvas,shape,fill,x,y,line,width,style,transform);
+}
+using ColorGlyph=bool(*)(BYTE*,float,float);
+ColorGlyph colorOriginal{};
+bool colorGlyph(BYTE* text,float x,float y){
+    if(textPass && !textPass->native){
+        auto font=reinterpret_cast<IUnknown*(*)(BYTE*)>(host::at<0x1feee0>())(text+(field<void*>(text,0x118)?0x118:0x58));
+        preview::ComPtr<IDWriteFontFace2> face;
+        if(SUCCEEDED(font->QueryInterface(IID_PPV_ARGS(&face))) && !face->IsColorFont())return false;
+        textPass->open();
+    }
+    return colorOriginal(text,x,y);
+}
+using TextImage=void(*)(BYTE*,float,float);
+TextImage imageOriginal{};
+void textImage(BYTE* text,float x,float y){
+    if(textPass && field<void*>(text,0x3a0))textPass->open();
+    imageOriginal(text,x,y);
+}
+using StrikeLine=void(*)(BYTE*);
+StrikeLine strikeOriginal{};
+void strikeLine(BYTE* text){
+    if(textPass && field<BYTE>(text,0x410))textPass->open();
+    strikeOriginal(text);
+}
+// The host compiles a std::wregex for every control code such as <s60>, twice per text and frame, and throws
+// it away. What it compiles from a constant never changes, so compile each pattern once and hand out what
+// copying a std::wregex gives: the same nodes and locale with one more reference. Matching stays the host's.
+struct Regex { BYTE* root; void* collate; void* ctype; void* reserved; void** locale; };
+static_assert(sizeof(Regex)==0x28);
+using BuildRegex=Regex*(*)(Regex*,const wchar_t*);
+BuildRegex regexOriginal{};
+std::atomic<bool> sharedPatterns{true},ownTags{true};
+std::span<const uint8_t> rdata;
+std::mutex tagLock;
+std::unordered_map<const void*,preview::TagPattern> tagPatterns; // by the root of the compiled pattern
+Regex* buildRegex(Regex* out,const wchar_t* pattern){
+    const auto at=reinterpret_cast<const uint8_t*>(pattern);
+    if(!sharedPatterns || at<rdata.data() || at>=rdata.data()+rdata.size())return regexOriginal(out,pattern); // .rdata only
+    static std::mutex lock;
+    static std::unordered_map<const wchar_t*,Regex> compiled; // about 30 patterns, kept until the host exits
+    std::lock_guard hold(lock);
+    auto found=compiled.find(pattern);
+    if(found==compiled.end()){
+        Regex made{};
+        regexOriginal(&made,pattern);
+        preview::TagPattern tag;
+        if(tag.load(pattern)){
+            std::lock_guard tags(tagLock);
+            tagPatterns.emplace(made.root,std::move(tag));
+        }
+        found=compiled.emplace(pattern,made).first;
+    }
+    *out=found->second;
+    _InterlockedIncrement(reinterpret_cast<long*>(out->root+0x2c));
+    static_cast<void(***)(void*)>(static_cast<void*>(out->locale))[0][1](out->locale); // _Incref
+    return out;
+}
+// std::regex_search on those patterns costs the host more than the rest of a control code. Fill in the same
+// std::wcmatch ourselves when the pattern is a simple one and matches right where the search starts.
+struct SubMatch { const wchar_t* first; const wchar_t* second; uint64_t matched; };
+struct MatchResults { const wchar_t* start; uint64_t ready; SubMatch* first; SubMatch* last; SubMatch* end; SubMatch prefix,suffix,null; };
+static_assert(sizeof(MatchResults)==sizeof(std::wcmatch) && sizeof(SubMatch)==sizeof(std::wcsub_match));
+using SearchTag=uint64_t(*)(const wchar_t*,const wchar_t*,MatchResults*,const Regex*,UINT,const wchar_t*);
+SearchTag searchOriginal{};
+uint64_t searchTag(const wchar_t* first,const wchar_t* stop,MatchResults* out,const Regex* regex,UINT flags,const wchar_t* before){
+    if(ownTags && out && !out->first && !flags && first==before){
+        const preview::TagPattern* tag{};
+        {
+            std::lock_guard hold(tagLock);
+            if(const auto found=tagPatterns.find(regex->root);found!=tagPatterns.end())tag=&found->second;
+        }
+        preview::TagPattern::Range m[preview::TagPattern::groupLimit];
+        // std::wregex gives up on very long texts. Leave those to it.
+        if(tag && tag->match(first,stop,m) && m[0].last-first<200){
+            const auto all=static_cast<SubMatch*>(reinterpret_cast<void*(*)(size_t)>(host::at<0x2eb4c4>())(tag->groups*sizeof(SubMatch)));
+            for(int i=0;i<tag->groups;i++)all[i]=m[i].first?SubMatch{m[i].first,m[i].last,1}:SubMatch{stop,stop,0};
+            const auto end=m[0].last;
+            *out={first,1,all,all+tag->groups,all+tag->groups,{first,first,0},{end,stop,end!=stop},{stop,stop,0}};
+            return 1;
+        }
+    }
+    return searchOriginal(first,stop,out,regex,flags,before);
+}
+// The host asks for a movie's picture only when it is about to draw it, so every frame waits for the decoder.
+// While a movie plays steadily, let the host's own request run once more for the next frame. It works out the
+// position and speed itself, so nothing is guessed.
+using PreloadMovie=uint64_t(*)(BYTE*,BYTE*,uint64_t,uint64_t);
+PreloadMovie preloadOriginal{};
+std::atomic<bool> readAhead{true};
+struct {
+    std::mutex lock;
+    std::unordered_map<BYTE*,int> shown; // the frame each movie was last asked for
+    uint64_t rendering=0,bytes=0;        // the frame being rendered and what its movies take at most
+} movies;
+uint64_t preloadMovie(BYTE* movie,BYTE* context,uint64_t c,uint64_t d){
+    const auto result=preloadOriginal(movie,context,c,d);
+    if(!watching || !readAhead)return result;
+    const auto object=field<BYTE*>(context,0x40);
+    const int frame=field<int>(context,0xc);
+    const UINT size=reinterpret_cast<UINT(*)(BYTE*)>(host::at<0x1b9930>())(movie);
+    {
+        std::lock_guard hold(movies.lock);
+        if(movies.rendering!=field<uint64_t>(context,0x30)){movies.rendering=field<uint64_t>(context,0x30);movies.bytes=0;}
+        movies.bytes+=uint64_t(size&0xffff)*(size>>16)*8;
+        const auto run=movies.shown.try_emplace(movie,frame).first;
+        // Skipped frames and a changing speed end the run, so a wrong step costs one extra read at most.
+        const bool steady=run->second==frame-1;
+        run->second=frame;
+        // Two frames of every movie have to stay in the host's picture cache with room for other pictures.
+        const uint64_t room=uint64_t(field<UINT>(field<BYTE*>(movie,0xc0),0x228))<<20;
+        if(!steady || !object || frame>=field<int>(object,0x54) || movies.bytes*3>room)return result;
+    }
+    BYTE section[0x20];
+    memcpy(section,context+0x50,sizeof section);
+    const double time=field<double>(context,0x10);
+    const auto place=[&](int f,double t){memcpy(context+0xc,&f,sizeof f);memcpy(context+0x10,&t,sizeof t);};
+    place(frame+1,time+1);
+    reinterpret_cast<void(*)(BYTE*,BYTE*,int,double)>(host::at<0x2913b0>())(context+0x50,object,frame+1,time+1);
+    preloadOriginal(movie,context,c,d);
+    place(frame,time);
+    memcpy(context+0x50,section,sizeof section);
+    return result;
+}
+// Every decoded picture gets memory of its own. Blocks this big come straight from Windows, which has to
+// clear and map each page again. While playing, keep a few freed blocks and hand them out at the same size.
+using AlignedAlloc=void*(*)(size_t,size_t);
+using AlignedFree=void(*)(void*);
+AlignedAlloc allocOriginal{};
+AlignedFree freeOriginal{};
+std::atomic<bool> reuseBlocks{true};
+struct Blocks {
+    static constexpr size_t least=1<<20,most=128<<20;
+    std::mutex lock;
+    std::unordered_map<void*,size_t> sizes;     // every live big block
+    std::vector<std::pair<size_t,void*>> spare; // oldest first
+    size_t held=0;
+    void clear(size_t limit=0){
+        while(held>limit){held-=spare.front().first;freeOriginal(spare.front().second);spare.erase(spare.begin());}
+    }
+} blocks;
+void* alignedAlloc(size_t size,size_t align){
+    if(size<blocks.least || align!=32)return allocOriginal(size,align);
+    std::unique_lock hold(blocks.lock);
+    void* p{};
+    const auto found=std::find_if(blocks.spare.begin(),blocks.spare.end(),[&](auto& b){return b.first==size;});
+    if(found!=blocks.spare.end()){p=found->second;blocks.held-=size;blocks.spare.erase(found);}
+    else{hold.unlock();p=allocOriginal(size,align);hold.lock();}
+    if(p)blocks.sizes[p]=size;
+    return p;
+}
+void alignedFree(void* p){
+    if(p){
+        std::lock_guard hold(blocks.lock);
+        if(const auto found=blocks.sizes.find(p);found!=blocks.sizes.end()){
+            const auto size=found->second;
+            blocks.sizes.erase(found);
+            if(watching && reuseBlocks && size<=blocks.most){
+                blocks.spare.push_back({size,p});blocks.held+=size;
+                blocks.clear(blocks.most);
+                return;
+            }
+        }
+    }
+    freeOriginal(p);
+}
+// The host stops keeping still pictures on the GPU once a frame uses 256 MB of them, but it counts a picture
+// again each time it is used. Count every file once per frame. The host starts a frame at zero.
+using LoadStill=void(*)(BYTE*,void*,const std::wstring*,double);
+LoadStill stillOriginal{};
+std::atomic<bool> countOnce{true};
+void loadStill(BYTE* cache,void* out,const std::wstring* path,double d){
+    static std::unordered_set<std::wstring> seen; // only the render thread loads stills
+    const auto before=field<int64_t>(cache,0x110);
+    stillOriginal(cache,out,path,d);
+    if(!countOnce)return;
+    if(!before)seen.clear();
+    if(field<int64_t>(cache,0x110)<=before)return;
+    if(!seen.insert(*path).second)memcpy(cache+0x110,&before,sizeof before);
+}
+// The host prepares the vertices of a model file again for every draw. See models.h.
+preview::Models models;
+std::atomic<bool> keepModels{true};
+size_t materialSize=0; // it grew by 8 bytes in 2.1.22
+thread_local std::weak_ptr<void> loadedModel;
+struct ModelDraw { std::shared_ptr<preview::Model> model; size_t at=0; };
+thread_local ModelDraw* modelDraw=nullptr;
+using GetModel=void(*)(void*,std::shared_ptr<void>*,void*,void*);
+GetModel getModelOriginal{};
+void getModel(void* cache,std::shared_ptr<void>* out,void* key,void* loader){
+    const bool drawing=_ReturnAddress()==host::at<0x1624d9>();
+    getModelOriginal(cache,out,key,loader);
+    if(drawing)loadedModel=*out;
+}
+using DrawModel=void(*)(const void*,void*);
+DrawModel drawModelOriginal{};
+void drawModel(const void* model,void* context){
+    const auto source=std::exchange(loadedModel,{}).lock();
+    ModelDraw draw;
+    if(keepModels && source && source.get()==model)draw.model=models.get(source,materialSize);
+    struct Restore { ModelDraw* prev; ~Restore(){modelDraw=prev;} } restore{modelDraw};
+    modelDraw=draw.model?&draw:nullptr;
+    drawModelOriginal(draw.model?draw.model->standIn:model,context);
+}
+// Every picture and shape is drawn through here, a model once for each material.
+using Output=void(*)(BYTE*,void*,void*);
+Output outputOriginal{};
+void output(BYTE* context,void* target,void* picture){
+    const auto draw=modelDraw;
+    if(!draw)return outputOriginal(context,target,picture);
+    struct Restore { ModelDraw* prev; ~Restore(){modelDraw=prev;} } restore{draw};
+    modelDraw=nullptr;
+    auto& shape=*reinterpret_cast<std::shared_ptr<void>*>(context+0x118);
+    draw->model->skipEmpty(draw->at);
+    bool right=true;
+    auto whole=draw->model->list(draw->at,shape.get(),picture!=nullptr,
+        []{return *reinterpret_cast<ID3D11DeviceContext**>(*reinterpret_cast<BYTE* const*>(host::at<0x5c2918>())+0x110);},right);
+    draw->at+=materialSize;
+    if(!right)keepModels=false;
+    if(!whole)return outputOriginal(context,target,picture);
+    whole.swap(shape);
+    outputOriginal(context,target,picture);
+    whole.swap(shape);
+}
+// The host shows each picture on time by polling the clock on the UI thread for up to 16 ms while it
+// holds the playback lock, which also keeps the render thread from queuing finished pictures.
+// Shrink that window to 1 ms and sleep through the rest without the lock.
+constexpr double pollWindow=0.016,shortWindow=0.001;
+using UpdateVideo=void(*)(BYTE*);
+UpdateVideo updateOriginal{};
+HANDLE waitTimer{};
+bool setPollWindow(double from,double to){
+    auto value=const_cast<uint8_t*>(host::at<0x4c6f98>());
+    DWORD old{};
+    if(memcmp(value,&from,sizeof from) || !VirtualProtect(value,sizeof to,PAGE_READWRITE,&old))return false;
+    memcpy(value,&to,sizeof to);
+    VirtualProtect(value,sizeof to,old,&old);
+    return true;
+}
+// Seconds until the next queued picture is due, or a negative value without one.
+double untilNext(BYTE* player){
+    if(!field<BYTE>(player,0x3a8))return -1;
+    auto lock=reinterpret_cast<int(*)(void*)>(host::at<0x2df918>());
+    auto unlock=reinterpret_cast<int(*)(void*)>(host::at<0x2df920>());
+    if(lock(player+0x278))return -1;
+    double left=-1;
+    const auto index=field<UINT>(player,0x538);
+    if(field<uint64_t>(player,0x4e0)>index){
+        const auto slot=(field<uint64_t>(player,0x4d8)+index)&(field<uint64_t>(player,0x4d0)-1);
+        const auto frame=field<int>(field<BYTE**>(player,0x4c8)[slot]);
+        const auto scene=field<BYTE*>(player,0x368);
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        const double speed=field<double>(player,0x4b0);
+        const double clock=double(now.QuadPart-field<int64_t>(player,0x4a0))/double(field<int64_t>(player,0x4a8))*speed;
+        const double due=double(field<int>(scene,0x98))*frame/field<int>(scene,0x94);
+        if(speed>0 && due-clock<=pollWindow)left=(due-clock)/speed;
+    }
+    unlock(player+0x278);
+    return left;
+}
+void updateVideo(BYTE* player){
+    // Like the host, show at most a few pictures before going back to the message loop.
+    for(int waits=0;;++waits){
+        updateOriginal(player);
+        const double left=waits<4?untilNext(player):-1;
+        if(!(left>shortWindow/2))return;
+        LARGE_INTEGER due;
+        due.QuadPart=-int64_t((left-shortWindow/2)*1e7);
+        if(SetWaitableTimerEx(waitTimer,&due,0,nullptr,nullptr,nullptr,0))WaitForSingleObject(waitTimer,200);
+    }
 }
 double tscHz=0;
 uint64_t threadCycles(){
@@ -320,8 +693,11 @@ uint64_t threadCycles(){
 }
 // Benchmark only: cycles the render thread spent computing versus the task's wall time.
 // The gap is waiting, mostly for the GPU or for room in the playback buffer.
-void timedRender(VideoTask* task){
-    if(csv.empty())return renderOriginal(task);
+void renderTask(VideoTask* task){
+    if(!watching || !direct || task->kind!=3 || task->number<0 ||
+       task->table!=host::at<0x4beb10>() || !task->callback || *task->callback!=host::at<0x4be298>() ||
+       task->number<*reinterpret_cast<const int*>(task->worker+0x220))
+        return renderOriginal(task);
     const auto start=Clock::now();
     const auto c0=threadCycles();
     renderOriginal(task);
@@ -331,35 +707,6 @@ void timedRender(VideoTask* task){
     stats.renderThread=GetCurrentThreadId();
     stats.taskCycles+=cycles;
     stats.taskMs+=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
-}
-void renderTask(VideoTask* task){
-    if(!watching || !direct || task->kind!=3 || task->number<0 ||
-       task->table!=base+0x4beb10 || !task->callback || *task->callback!=base+0x4be298 ||
-       task->number<*reinterpret_cast<const int*>(task->worker+0x220))
-        return renderOriginal(task);
-    if(!proxyEnabled)return timedRender(task);
-    const auto start=Clock::now();
-    bool hit=false;
-    {
-        std::lock_guard lock(gate);
-        ++stats.jobs;
-        if(proxyEnabled && !failed && watching){
-            queue.selectScene(task->scene);
-            if(fitted())
-                hit=queue.take(task->scene,task->number,last.box,&proxySource);
-            if(!hit)rendering={task->number,queue.generation};
-        }
-    }
-    // Never hold gate across the player callback. It acquires the playback mutex.
-    if(hit){
-        int number=task->number;
-        using Enqueue=void(*)(void*,int*,Source*);
-        reinterpret_cast<Enqueue>(const_cast<unsigned char*>(base)+0x28d700)(task->callback,&number,&proxySource);
-    }else timedRender(task);
-    std::lock_guard lock(gate);
-    if(hit)queue.forget(&proxySource);
-    rendering={};
-    stats.renderMs+=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
 }
 struct RgbaView {
     UINT w{},h{},pitch{},format{};
@@ -405,11 +752,12 @@ struct alignas(16) ColorTarget {
     UINT w{},h{},format=DXGI_FORMAT_R8G8B8A8_UNORM,count=1,quality{},pad{};
     ID3D11Texture2D* rgba{};
     unsigned char rest[168]{};
-    ~ColorTarget(){reinterpret_cast<void(*)(void*)>(const_cast<uint8_t*>(base)+0x1f2880)(this);}
+    ~ColorTarget(){reinterpret_cast<void(*)(void*)>(const_cast<uint8_t*>(host::at<0x1f2880>()))(this);}
 };
 static_assert(offsetof(ColorTarget,rgba)==0x20 && offsetof(ColorTarget,rest)==40);
 std::optional<ColorTarget> color;
-// Benchmark only: GPU time of the color pass and the copy or scale into the queue.
+// Benchmark only, off by default: GPU time of the color pass and the copy or scale into the queue. With these
+// queries in flight the NVIDIA driver keeps what every draw frees, about 1 KB each, up to a gigabyte.
 struct GpuClock {
     preview::ComPtr<ID3D11Query> q[8][3];
     preview::ComPtr<ID3D11DeviceContext> dc;
@@ -470,31 +818,22 @@ bool send(void* out,Source* src) {
     if(!frame)return false;
     stats.format=d.Format;
     if(!queue.acquire(frame))return false;
-    if(!csv.empty()){
+    if(bench.clock){
         if(!gpuClock)gpuClock.emplace();
         gpuClock->begin(device.Get(),queue.encoder.Get());
     }
-    auto host=const_cast<uint8_t*>(base);
     // The color pass and queue copy share one immediate context, so the next pass can reuse the target.
     if(!color || color->service!=src->service || color->w!=w || color->h!=h){
         auto& buffer=color.emplace();
         buffer.service=src->service;
-        reinterpret_cast<void(*)(void*,UINT,UINT)>(host+0x1f2a70)(&buffer,w,h);
+        reinterpret_cast<void(*)(void*,UINT,UINT)>(host::at<0x1f2a70>())(&buffer,w,h);
         if(!buffer.rgba){color.reset();if(gpuClock)gpuClock->end();*frame={};return false;}
     }
     auto shader=*static_cast<unsigned char**>(out)+0xb0;
-    reinterpret_cast<void(*)(void*,void*,ID3D11ShaderResourceView*,int)>(host+0x1f21f0)(shader,&*color,original.Get(),0);
+    reinterpret_cast<void(*)(void*,void*,ID3D11ShaderResourceView*,int)>(host::at<0x1f21f0>())(shader,&*color,original.Get(),0);
     const bool pushed=queue.push(frame,out,color->rgba,true);
     if(gpuClock)gpuClock->end();
     if(!pushed)return false;
-    if(proxyEnabled && fits && rendering.number>=0 && rendering.generation==queue.generation){
-        int number{};
-        memcpy(&number,static_cast<unsigned char*>(out)-8,sizeof number);
-        if(number==rendering.number){
-            frame->number=number;
-            frame->generation=rendering.generation;
-        }
-    }
     if(fits){
         if(stats.storedW && (stats.storedW!=frame->w || stats.storedH!=frame->h))++stats.resizes;
         stats.storedW=frame->w;stats.storedH=frame->h;
@@ -504,18 +843,7 @@ bool send(void* out,Source* src) {
     return true;
 }
 uintptr_t readFrame(void* out,Source* src) {
-    if(src==&proxySource){
-        std::lock_guard lock(gate);
-        queue.forget(out);
-        if(auto f=queue.find(src)){
-            f->key=out;
-            // A playback served only from proxies never reaches the timed path below.
-            if(!stats.requests)stats.start=Clock::now();
-            ++stats.hits;++stats.sent;++stats.requests;
-        }
-        return 0;
-    }
-    if(_ReturnAddress()!=base+0x28ba35 || !src)return readOriginal(out,src);
+    if(_ReturnAddress()!=host::at<0x28ba35>() || !src)return readOriginal(out,src);
     auto start=Clock::now();
     const auto c0=threadCycles();
     bool gpu=false;
@@ -535,7 +863,7 @@ uintptr_t readFrame(void* out,Source* src) {
         int number{};
         memcpy(&number,static_cast<BYTE*>(out)-8,sizeof number);
         auto& p=rgbaView(out);
-        if(number>=0 && number<12){
+        if(number>=0 && number<240 && number%20==0){
             std::ofstream frame(csv.parent_path()/("check-"+std::to_string(int(gpuFigures.load()))+"-"+std::to_string(number)+".rgba"),std::ios::binary);
             for(UINT y=0;y<p.h;y++)frame.write(static_cast<char*>(p.pixels)+size_t(p.pitch)*y,p.w*4);
         }
@@ -557,15 +885,12 @@ uintptr_t readFrame(void* out,Source* src) {
 }
 uintptr_t displayFrame(void* target,void* image) {
     auto site=_ReturnAddress();
-    if(site!=base+0x89d80 && site!=base+0x8fd41)return displayOriginal(target,image);
+    if(site!=host::at<0x89d80>() && site!=host::at<0x8fd41>())return displayOriginal(target,image);
     bool queued=false,shown=false;
     MappedPicture fallback;
     {
         std::lock_guard lock(gate);
         auto next=layout(target);
-        if((layoutKnown || !queue.proxies.empty()) &&
-           (last.window!=next.window || last.box.w!=next.box.w || last.box.h!=next.box.h || last.zoom!=next.zoom))
-            queue.invalidate();
         last=next;
         panel=target;
         layoutKnown=true;
@@ -596,9 +921,6 @@ uintptr_t displayFrame(void* target,void* image) {
             else {
                 drawFailures=0;
                 ++stats.presented;
-                const bool replay=f->replay;
-                if(replay)++stats.used;
-                if(proxyEnabled && queue.retain(*f,last.box) && !replay)++stats.created;
             }
         }
         // After a single missed frame keep the previous picture instead of uncovering the host's old one.
@@ -608,8 +930,14 @@ uintptr_t displayFrame(void* target,void* image) {
     if(fallback.staging || !queued)ret=displayOriginal(target,image);
     if(watching && (!queued || shown || fallback.staging)){
         std::lock_guard lock(gate);
-        stats.last=Clock::now();
-        if(!stats.displayed++)stats.first=stats.last;
+        const auto now=Clock::now();
+        if(!stats.displayed++)stats.first=now;
+        else{
+            const double gap=std::chrono::duration<double,std::milli>(now-stats.last).count();
+            stats.longest=std::max(stats.longest,gap);
+            stats.drift+=std::abs(gap-frameMs);
+        }
+        stats.last=now;
     }
     return ret;
 }
@@ -623,12 +951,22 @@ void loadBench(){
         auto key=line.substr(0,eq);
         bool on=line.compare(eq+1,1,"1")==0;
         if(key=="direct")direct=on;
-        else if(key=="proxy" && renderOriginal){proxyEnabled=on;if(!on)queue.invalidate();}
         else if(key=="seed")bench.seed=on;
         else if(key=="recover")bench.recover=on;
-        else if(key=="figures"){
-            if(gpuFigures.exchange(on)!=on)queue.invalidate();
+        else if(key=="clock")bench.clock=on;
+        else if(key=="wait" && updateOriginal){
+            if(on)setPollWindow(pollWindow,shortWindow);
+            else setPollWindow(shortWindow,pollWindow);
         }
+        else if(key=="figures")gpuFigures=on;
+        else if(key=="texts")gpuTexts=on;
+        else if(key=="patterns")sharedPatterns=on;
+        else if(key=="tags")ownTags=on;
+        else if(key=="outlines")directOutlines=on;
+        else if(key=="ahead")readAhead=on;
+        else if(key=="blocks")reuseBlocks=on;
+        else if(key=="stills")countOnce=on;
+        else if(key=="models")keepModels=on;
 #ifdef PREVIEW_PIXEL_CHECK
         else if(key=="verify")bench.verify=on;
 #endif
@@ -636,7 +974,10 @@ void loadBench(){
 }
 void onState(void*) {
     bool playing=editor->get_edit_state()==EDIT_HANDLE::EDIT_STATE_PLAY;
+    EDIT_INFO info{};
+    if(playing && !csv.empty())editor->get_edit_info(&info,sizeof info);
     std::scoped_lock lock(gate,figureGate);
+    if(playing)frameMs=info.rate>0?1000.*info.scale/info.rate:0;
     if(playing && !csv.empty())loadBench();
     watching=playing;
     if(!playing && stats.requests) {
@@ -646,20 +987,21 @@ void onState(void*) {
             bool fresh=!fs::exists(csv,e) || fs::file_size(csv,e)==0;
             std::ofstream f(csv,std::ios::app);
             if(fresh)f<<"direct,requests,scaled,displayed,fps,bytes,ms,sent,presented,missed,failure,box_x,box_y,box_w,box_h,"
-                "zoom,ready,stored_w,stored_h,mapped,peak_shared,startup_ms,resizes,centered,proxy,jobs,created,hits,used,"
-                "proxies,proxy_bytes,render_ms,format,seed,recover,seeded,dropped,gpu_ms,gpu_frames,"
-                "tasks,task_ms,task_cpu_ms,read_cpu_ms,render_tid,figures,draws,shader_draws\n";
+                "zoom,ready,stored_w,stored_h,mapped,peak_shared,startup_ms,resizes,centered,"
+                "format,seed,recover,seeded,dropped,gpu_ms,gpu_frames,"
+                "tasks,task_ms,task_cpu_ms,read_cpu_ms,render_tid,figures,draws,shader_draws,"
+                "drift_ms,longest_ms,texts,text_draws,mixed_texts\n";
             f<<direct.load()<<','<<stats.requests<<','<<stats.scaled<<','<<stats.displayed<<','<<stats.fps()
              <<','<<stats.bytes<<','<<stats.ms<<','<<stats.sent<<','<<stats.presented<<','<<stats.missed<<','<<failure
              <<','<<last.box.x<<','<<last.box.y<<','<<last.box.w<<','<<last.box.h<<','<<last.zoom<<','<<ready
              <<','<<stats.storedW<<','<<stats.storedH<<','<<stats.mapped<<','<<queue.peakBytes<<','<<stats.startupMs()
-             <<','<<stats.resizes<<','<<stats.centered<<','<<proxyEnabled.load()<<','<<stats.jobs
-             <<','<<stats.created<<','<<stats.hits<<','<<stats.used<<','<<queue.proxies.size()
-             <<','<<queue.proxyBytes<<','<<stats.renderMs<<','<<stats.format<<','<<bench.seed
+             <<','<<stats.resizes<<','<<stats.centered<<','<<stats.format<<','<<bench.seed
              <<','<<bench.recover<<','<<stats.seeded<<','<<stats.dropped<<','<<stats.gpuMs<<','<<stats.gpuFrames
              <<','<<stats.tasks<<','<<stats.taskMs<<','<<(tscHz?stats.taskCycles*1000/tscHz:0)
              <<','<<(tscHz?stats.readCycles*1000/tscHz:0)<<','<<stats.renderThread
-             <<','<<gpuFigures.load()<<','<<stats.draws<<','<<stats.shaderDraws<<'\n';
+             <<','<<gpuFigures.load()<<','<<stats.draws<<','<<stats.shaderDraws
+             <<','<<(stats.displayed>1?stats.drift/(stats.displayed-1):0)<<','<<stats.longest
+             <<','<<gpuTexts.load()<<','<<stats.texts<<','<<stats.mixedTexts<<'\n';
             auto path=csv.parent_path()/"visibility064.csv";
             bool first=!fs::exists(path,e) || fs::file_size(path,e)==0;
             std::ofstream v(path,std::ios::app);
@@ -669,26 +1011,26 @@ void onState(void*) {
         }
     }
     if(!playing){
-        painter={};
-        if(failed || !direct || !proxyEnabled)queue.invalidate();
+        painter={};textPainter={};
+        {std::lock_guard hold(movies.lock);movies.shown.clear();}
+        {std::lock_guard hold(blocks.lock);blocks.clear();}
+        models.clear(false);
         gpuClock.reset();
-        screen.close();color.reset();queue.finish();rendering={};ready=failed=layoutKnown=preload=false;failure=sendFailures=drawFailures=0;stats={};
+        screen.close();color.reset();queue.finish();ready=failed=layoutKnown=preload=false;failure=sendFailures=drawFailures=0;stats={};
     }
 }
 bool install() try {
     wchar_t file[32768]{};
     auto n=GetModuleFileNameW(nullptr,file,32768);
     if(!n || n>=32768)return false;
-    std::ifstream stream(file,std::ios::binary|std::ios::ate);
-    if(stream.tellg()!=6291456)return false;
-    std::vector<uint8_t> bytes(6291456);
-    stream.seekg(0);
-    if(!stream.read(reinterpret_cast<char*>(bytes.data()),bytes.size()) ||
-       !avihook::compat::digestMatches(bytes.data(),6291456,"241655D93E232AF882DE2AEFB640A2E5553E31ECA287A2748622D4AAF96E8C66"))return false;
     auto disk=nsb::Image::fromFile(file);
-    if(!disk)return false;
-    for(auto r:{0x28ba30,0x1f0c40,0x830e0,0x1f2a70,0x1f21f0,0x1f2880,0x89d7b,0x8fd3c})
-        if(memcmp(disk->at(r),base+r,32))return false;
+    if(!disk || !host::find(*disk))return false;
+    rdata=nsb::Image::fromModule(GetModuleHandleW(nullptr))->section(".rdata");
+    // Another plugin may have patched the same code. Each part is only used while it is as the file has it.
+    const auto same=[&](std::initializer_list<uint32_t> names,size_t bytes=32){
+        return std::all_of(names.begin(),names.end(),[&](uint32_t r){return !memcmp(disk->at(host::rva(r)),host::base+host::rva(r),bytes);});
+    };
+    if(!same({0x28ba30,0x1f0c40,0x830e0,0x1f2a70,0x1f21f0,0x1f2880,0x89d7b,0x8fd3c}))return false;
     auto folder=fs::path(file).parent_path();
     if(fs::is_regular_file(folder/L"PreviewBench.flag")){
         csv=folder/L"bench.csv";
@@ -702,29 +1044,84 @@ bool install() try {
         tscHz=double(r1-r0)*f.QuadPart/double(b.QuadPart-a.QuadPart);
     }
     auto g=std::make_unique<avihook::Group>();
-    g->add("48 89 5C 24 18 55 56 57 48 83 EC 50 48 8B 05 3D B4 37 00 48 33 C4 48 89 44 24 48",readFrame,readOriginal);
-    g->add("48 89 5C 24 18 55 56 57 48 81 EC 90 00 00 00 48 8B 05 9A 8F 4E 00",displayFrame,displayOriginal);
-    // The hook is installed whenever the host matches; proxyEnabled only switches its use.
-    bool proxyUsable=true;
-    for(auto r:{0x29a590,0x29a69e,0x28d700,0x28b870,0x28b9bd})
-        if(memcmp(disk->at(r),base+r,32))proxyUsable=false;
-    if(*reinterpret_cast<const uint8_t* const*>(base+0x4be2a8)!=base+0x28d700 ||
-       *reinterpret_cast<const uint8_t* const*>(base+0x4beb20)!=base+0x29a590)proxyUsable=false;
-    if(proxyUsable)
-        g->add("48 89 5C 24 10 57 48 81 EC C0 00 00 00 48 8B 05 EC 1A 2D 00 48 33 C4 48 89 84 24 B0 00 00 00 48 8B D9 8B 49",renderTask,renderOriginal);
-    bool compatible=true;
-    for(auto r:{0x29ce30,0x29b930,0x29bad0,0x29b9ca,0x29bba5,0x29bbe2,0x29bf1a,0x29c024,0x1f4850,0x2eb4c4})
-        if(memcmp(disk->at(r),base+r,32))compatible=false;
+    const auto hook=[&](uint32_t name,auto replacement,auto& original){g->add(host::entry(*disk,name),replacement,original);};
+    hook(0x1f0c40,readFrame,readOriginal);
+    hook(0x830e0,displayFrame,displayOriginal);
+    if(!csv.empty() && same({0x29a590,0x29a69e}))
+        hook(0x29a590,renderTask,renderOriginal);
+    bool compatible=same({0x29ce30,0x29b930,0x29bad0,0x29b9ca,0x29bba5,0x29bbe2,0x29bf1a,0x29c024,0x1f4850,0x2eb4c4});
     if(compatible)
-        g->add("48 8B C4 55 53 56 57 41 54 41 55 41 56 41 57 48 8D 68 88 48 81 EC 38 01 00 00 C5 F8 29 70 A8 C5 F8 29 78 98 C5 78 29 40 88 C5 78 29 88 78 FF FF FF C5 78 29 90 68",drawFigure,drawOriginal);
-    for(auto r:{0x1b7630,0x294b55,0x1b77eb,0x139ea0,0x2923a0,0x292560,0x12d920,0x1c1690,0x139d90,0x136ca0,0x12f8e0})
-        if(memcmp(disk->at(r),base+r,32))compatible=false;
+        hook(0x29bad0,drawFigure,drawOriginal);
+    compatible=compatible && same({0x1b7630,0x294b55,0x1b77eb,0x139ea0,0x2923a0,0x292560,0x12d920,0x1c1690,0x139d90,0x136ca0,0x12f8e0});
     if(compatible)
-        g->add("48 8B C4 48 89 70 18 48 89 78 20 41 56 48 81 EC 90 00 00 00 48 8B FA C5 F8 29 70 E8 48 8B F1 C5 F8 29 78 D8",loadFigure,loadOriginal);
+        hook(0x1b7630,loadFigure,loadOriginal);
+    const bool sameText=same({0x1f7fd0,0x1f8001,0x1f8041,0x1f8080,0x1f80b0,0x1f8100,0x1ebc40,0x1ebc7a,0x1ebcf4,0x1feee0,0x1f8cd0,0x1f8d55,0x1f909f,0x1f9133,
+                0x1ebe20,0x1ebf5b,0x1f9bf0,0x1f9c28,0x1f9600,0x1f966d,0x1f7d80,0x1f7d9f,0x1bbafa,0x1bbb07,0x1bc9b5,0x1bca01,0x27a34d,0x27a359});
+    if(sameText){
+        hook(0x1f7fd0,renderText,textOriginal);
+        hook(0x1ebe20,drawOutline,outlineOriginal);
+        hook(0x1f9bf0,colorGlyph,colorOriginal);
+        hook(0x1f9600,textImage,imageOriginal);
+        hook(0x1f7d80,strikeLine,strikeOriginal);
+    }
+    if(same({0x13570},0x1ec) && same({0x134f0},0x7d))
+        hook(0x13570,buildRegex,regexOriginal);
+    knownOutlineCall=sameText && same({0x1f8d78},0xe8) && same({0x1f927a},0x2c);
+    if(same({0xbb670},0x1e0))
+        hook(0xbb670,searchTag,searchOriginal);
+    if(same({0x1b9570},0xbb) && same({0x1b9930},0x40) && same({0x2913b0},0x102) && same({0x22ad0},0x40))
+        hook(0x1b9570,preloadMovie,preloadOriginal);
+    if(same({0x2f98b0},0x90) && same({0x2b300},0x87)){
+        hook(0x2f98cc,alignedAlloc,allocOriginal);
+        hook(0x2f98b0,alignedFree,freeOriginal);
+    }
+    if(same({0x29090},0x70))
+        hook(0x29090,loadStill,stillOriginal);
+    const auto modelCode=avihook::functions(*disk);
+    for(const auto& f:modelCode)if(f.BeginAddress==host::rva(0x1e7090)){
+        const auto size=f.EndAddress-f.BeginAddress;
+        materialSize=size==1697?0x60:size==2577?0x68:0;
+    }
+    if(materialSize && same({0x1623a0},0x2c5) && same({0x24c60,0x1e7090,0x294300})){
+        hook(0x24c60,getModel,getModelOriginal);
+        hook(0x1e7090,drawModel,drawModelOriginal);
+        hook(0x294300,output,outputOriginal);
+    }
+    const bool sameWait=same({0x28ba70,0x28bbd8,0x28bc0c,0x28bc34,0x28bca2,0x28bd00,0x28be2e,0x2df918,0x2df920}) && same({0x4c6f98},8);
+    waitTimer=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);
+    if(sameWait && waitTimer)
+        hook(0x28ba70,updateVideo,updateOriginal);
     g->enable();
     hooks=g.release();
+    if(updateOriginal)setPollWindow(pollWindow,shortWindow);
     return true;
 } catch(...){return false;}
+fs::path settings;
+void loadSettings(){
+    wchar_t file[32768]{};
+    HMODULE self{};
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCWSTR>(&loadSettings),&self);
+    const auto n=GetModuleFileNameW(self,file,32768);
+    if(!n || n>=32768)return;
+    settings=fs::path(file).replace_extension(L".ini");
+    auto read=[](const wchar_t* name,bool value){
+        return GetPrivateProfileIntW(L"PreviewDirect",name,value,settings.c_str())!=0;
+    };
+    direct=read(L"Direct3D",true);
+    gpuFigures=read(L"Figures",false);
+    gpuTexts=read(L"Texts",false);
+}
+void saveSettings(HWND w){
+    bool saved=!settings.empty();
+    auto write=[&](const wchar_t* name,bool value){
+        saved=saved && WritePrivateProfileStringW(L"PreviewDirect",name,value?L"1":L"0",settings.c_str());
+    };
+    write(L"Direct3D",direct);
+    write(L"Figures",gpuFigures);
+    write(L"Texts",gpuTexts);
+    if(!saved)MessageBoxW(w,L"設定を保存できませんでした。今回の起動中だけ有効です。",L"PreviewDirect",MB_OK|MB_ICONWARNING);
+}
 void displayMode(HWND w,HINSTANCE){
     if(!hooks || editor->get_edit_state()!=EDIT_HANDLE::EDIT_STATE_EDIT){
         MessageBoxW(w,L"対象外のバージョンか、再生・出力中です。",L"PreviewDirect",MB_OK);return;
@@ -738,7 +1135,7 @@ void displayMode(HWND w,HINSTANCE){
     int choice=MessageBoxW(w,text,L"PreviewDirect",MB_YESNOCANCEL|MB_ICONQUESTION|(direct?MB_DEFBUTTON1:MB_DEFBUTTON2));
     if(choice==IDYES||choice==IDNO){
         direct=choice==IDYES;
-        if(!direct)clearProxies(nullptr);
+        saveSettings(w);
     }
 }
 void figureMode(HWND w,HINSTANCE){
@@ -751,52 +1148,47 @@ void figureMode(HWND w,HINSTANCE){
     swprintf_s(text,L"図形の GPU 描画　%s\n前回の対象図形　シェーダー %u 回　Direct2D %u 回\n画面外でスキップ %u 回　部分描画 %u 回\nうちカメラ制御あり　スキップ %u 回　部分描画 %u 回\n\n映像表示で Direct3D 11 を選んでください。\n再生中は画面内に映る範囲を判定できる図形だけ描画範囲を絞ります。\n輪郭の色や滑らかさが標準描画と異なることがあります。\n停止中の編集画面と書き出しには適用しません。\n\n図形の GPU 描画を使いますか？",
         gpuFigures?L"有効":L"無効",c.shaderDraws,c.draws,c.culled,c.clipped,c.cameraCulled,c.cameraClipped);
     int choice=MessageBoxW(w,text,L"PreviewDirect",MB_YESNOCANCEL|MB_ICONQUESTION|(gpuFigures?MB_DEFBUTTON1:MB_DEFBUTTON2));
-    if((choice==IDYES || choice==IDNO) && gpuFigures.exchange(choice==IDYES)!=(choice==IDYES))
-        clearProxies(nullptr);
+    if(choice==IDYES || choice==IDNO){
+        gpuFigures=choice==IDYES;
+        saveSettings(w);
+    }
 }
-void proxyMode(HWND w,HINSTANCE){
-    if(!hooks || !renderOriginal || editor->get_edit_state()!=EDIT_HANDLE::EDIT_STATE_EDIT){
+void textMode(HWND w,HINSTANCE){
+    if(!hooks || !textOriginal || editor->get_edit_state()!=EDIT_HANDLE::EDIT_STATE_EDIT){
         MessageBoxW(w,L"対象外のバージョンか、再生・出力中です。",L"PreviewDirect",MB_OK);return;
     }
     Counts c;
-    size_t count,bytes;
-    {
-        std::lock_guard lock(gate);
-        c=previous;count=queue.proxies.size();bytes=queue.proxyBytes;
-    }
-    wchar_t msg[600]{};
-    swprintf_s(msg,L"プロキシ編集　%s\nGPU に保持中　%zu 枚　%.1f MiB\n前回の再生　新規 %u 枚　再利用 %u 枚\n\n自動倍率と Direct3D 11 が必要です。初回の再生で表示サイズの画像を作り、同じ区間の再生で描画を省きます。\n毎回変化するスクリプトや外部で更新した素材の確認には無効にしてください。\n\nプロキシ編集を使いますか？\n「いいえ」で無効にし、保持した画像を破棄します。",
-        proxyEnabled?L"有効":L"無効",count,bytes/1048576.,c.created,c.used);
-    int choice=MessageBoxW(w,msg,L"PreviewDirect",MB_YESNOCANCEL|MB_ICONQUESTION|(proxyEnabled?MB_DEFBUTTON1:MB_DEFBUTTON2));
-    if(choice==IDYES||choice==IDNO){
-        proxyEnabled=choice==IDYES;
-        if(!proxyEnabled)clearProxies(nullptr);
+    {std::lock_guard lock(gate);c=previous;}
+    wchar_t text[512]{};
+    swprintf_s(text,L"文字の GPU 描画　%s\n前回の再生　GPU で描いたテキスト %u 回\nうち一部を Direct2D で描画 %u 回\n\n映像表示で Direct3D 11 を選んでください。\n絵文字、画像、取り消し線、縁取り文字(角)は Direct2D で描きます。\n輪郭の滑らかさが標準描画と少し異なります。\n停止中の編集画面と書き出しには適用しません。\n\n文字の GPU 描画を使いますか？",
+        gpuTexts?L"有効":L"無効",c.texts,c.mixedTexts);
+    int choice=MessageBoxW(w,text,L"PreviewDirect",MB_YESNOCANCEL|MB_ICONQUESTION|(gpuTexts?MB_DEFBUTTON1:MB_DEFBUTTON2));
+    if(choice==IDYES || choice==IDNO){
+        gpuTexts=choice==IDYES;
+        saveSettings(w);
     }
 }
 }
-EXTERN_C __declspec(dllexport) DWORD RequiredVersion(){return 2012200;}
+EXTERN_C __declspec(dllexport) DWORD RequiredVersion(){return 2012100;}
 EXTERN_C __declspec(dllexport) COMMON_PLUGIN_TABLE* GetCommonPluginTable(){
-    static COMMON_PLUGIN_TABLE info{L"PreviewDirect",L"PreviewDirect 0.6.5 図形の GPU 描画"};
+    static COMMON_PLUGIN_TABLE info{L"PreviewDirect",L"PreviewDirect 0.12.0 プレビュー再生の高速化"};
     return &info;
 }
 EXTERN_C __declspec(dllexport) void RegisterPlugin(HOST_APP_TABLE* host){
     editor=host->create_edit_handle();
+    loadSettings();
     if(editor && install())host->register_event_listener(EVENT_TYPE::CHANGE_EDIT_STATE,nullptr,onState);
     host->register_config_menu(L"PreviewDirect 映像表示",displayMode);
     host->register_config_menu(L"PreviewDirect 図形の GPU 描画",figureMode);
-    if(hooks && (renderOriginal || drawOriginal)){
-        host->register_event_listener(EVENT_TYPE::UPDATE_OBJECT,nullptr,clearProxies);
-        host->register_event_listener(EVENT_TYPE::CHANGE_EDIT_SCENE,nullptr,clearProxies);
-        host->register_project_load_handler([](PROJECT_FILE*){clearProxies(nullptr);});
-        host->register_clear_cache_handler([](EDIT_SECTION*){clearProxies(nullptr);});
-    }
-    host->register_config_menu(L"PreviewDirect プロキシ編集",proxyMode);
+    host->register_config_menu(L"PreviewDirect 文字の GPU 描画",textMode);
 }
 EXTERN_C __declspec(dllexport) void UninitializePlugin(){
+    if(updateOriginal)setPollWindow(shortWindow,pollWindow);
     if(hooks && hooks->close()){delete hooks;hooks=nullptr;}
+    models.clear(true);
     if(hooks){
         HMODULE pin{};
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,
                            reinterpret_cast<LPCWSTR>(&readFrame),&pin);
-    } else {gpuClock.reset();screen.close();color.reset();queue={};painter={};}
+    } else {gpuClock.reset();screen.close();color.reset();queue={};painter={};textPainter={};}
 }

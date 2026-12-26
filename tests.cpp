@@ -1,5 +1,14 @@
 #include "present.h"
 #include "figures.h"
+#include "text.h"
+#include "tags.h"
+#include "models.h"
+#include "host.h"
+#include <filesystem>
+#include <dwrite.h>
+#include <random>
+#include <regex>
+#include <DirectXPackedVector.h>
 #include <cassert>
 #include <cstdio>
 #include <vector>
@@ -114,39 +123,6 @@ void testResize(ID3D11Device* dev){
     }
     q.screen->Unmap(stage.Get(),0);
     puts("PASS: mixed sizes, centered old frames, full-resolution restoration, 3:1 stripe average");
-}
-void testProxy(ID3D11Device* dev){
-    Queue q;
-    Rect box{0,0,80,45};
-    int key{};
-    q.selectScene(3);
-    assert(q.init(dev,320,180,box));
-    D3D11_TEXTURE2D_DESC d{320,180,1,1,DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_SHADER_RESOURCE};
-    ComPtr<ID3D11Texture2D> src;
-    assert(SUCCEEDED(dev->CreateTexture2D(&d,nullptr,&src)));
-    auto f=q.claim();
-    assert(q.push(f,&key,src.Get()));
-    f->number=41;f->generation=q.generation;
-    for(int i=0;i<4;i++){
-        assert(f->consumer->AcquireSync(f->replay?0:1,500)==S_OK);
-        assert(SUCCEEDED(f->consumer->ReleaseSync(0)));
-        f->key=nullptr;
-        assert(q.retain(*f,box));
-        q.finish();
-        assert(q.proxyBytes==80*45*4 && q.proxies.size()==1);
-        assert(!q.take(4,41,box,&key) && !q.take(3,42,box,&key));
-        assert(!q.take(3,41,{0,0,160,90},&key));
-        assert(q.take(3,41,box,&key));
-        assert(q.proxyBytes==0 && q.proxies.empty());
-        f=q.find(&key);
-        assert(f && f->replay);
-    }
-    q.invalidate();
-    f->key=nullptr;
-    assert(!q.retain(*f,box));
-    q.finish();
-    assert(!q.dst && q.proxies.empty());
-    puts("PASS: proxy replay, scene, time, size and edit invalidation");
 }
 void testOddFootprint(ID3D11Device* dev){
     // 1920 -> 716 has a non-integer footprint: the 2x2 bilinear taps must match the exact area average.
@@ -345,13 +321,316 @@ void testFigures(ID3D11Device* dev){
     puts("PASS: direct UAV, copy fallback and excessive work rejected before output allocation");
     puts("PASS: GPU coverage, fresh color, adaptive target, CS state restoration and fallback");
 }
+void testTexts(ID3D11Device* dev){
+    constexpr UINT size=64;
+    ComPtr<ID3D11DeviceContext> dc;
+    dev->GetImmediateContext(&dc);
+    ComPtr<ID2D1Factory> factory;
+    assert(SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,factory.GetAddressOf())));
+    D3D11_TEXTURE2D_DESC d{size,size,1,1,DXGI_FORMAT_R16G16B16A16_FLOAT,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE};
+    ComPtr<ID3D11Texture2D> image,stage;
+    ComPtr<ID3D11RenderTargetView> view;
+    assert(SUCCEEDED(dev->CreateTexture2D(&d,nullptr,&image)) && SUCCEEDED(dev->CreateRenderTargetView(image.Get(),nullptr,&view)));
+    d.Usage=D3D11_USAGE_STAGING;d.BindFlags=0;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+    assert(SUCCEEDED(dev->CreateTexture2D(&d,nullptr,&stage)));
+    TextPainter painter;
+    std::vector<float> px(size*size*4);
+    auto begin=[&]{const float zero[4]{};dc->ClearRenderTargetView(view.Get(),zero);assert(painter.begin(image.Get()));};
+    auto read=[&]{
+        painter.flush();
+        dc->CopyResource(stage.Get(),image.Get());
+        D3D11_MAPPED_SUBRESOURCE m{};
+        assert(SUCCEEDED(dc->Map(stage.Get(),0,D3D11_MAP_READ,0,&m)));
+        for(UINT y=0;y<size;y++)DirectX::PackedVector::XMConvertHalfToFloatStream(&px[y*size*4],4,
+            reinterpret_cast<const WORD*>(static_cast<BYTE*>(m.pData)+y*m.RowPitch),2,size*4);
+        dc->Unmap(stage.Get(),0);
+    };
+    auto near_=[&](UINT x,UINT y,UINT channel,float want,float off=.004f){
+        const float got=px[(y*size+x)*4+channel];
+        if(std::abs(got-want)>off)printf("(%u,%u)[%u] %f, expected %f\n",x,y,channel,got,want);
+        return std::abs(got-want)<=off;
+    };
+    using Points=std::vector<D2D1_POINT_2F>;
+    auto polygon=[&](std::initializer_list<Points> figures){
+        ComPtr<ID2D1PathGeometry> path;ComPtr<ID2D1GeometrySink> sink;
+        assert(SUCCEEDED(factory->CreatePathGeometry(&path)) && SUCCEEDED(path->Open(&sink)));
+        for(auto& f:figures){
+            sink->BeginFigure(f[0],D2D1_FIGURE_BEGIN_FILLED);
+            sink->AddLines(f.data()+1,UINT32(f.size()-1));
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        }
+        assert(SUCCEEDED(sink->Close()));
+        return path;
+    };
+    auto box=[](float a,float b,float c,float e){return Points{{a,b},{c,b},{c,e},{a,e}};};
+    const D2D1_MATRIX_3X2_F still{1,0,0,1,0,0};
+    const D2D1_COLOR_F red{1,0,0,1},blue{0,0,1,1},half{1,1,1,.5f};
+    // Fractional edges, a hole, a transform and an opacity.
+    begin();
+    auto ring=polygon({box(4.25f,4,20,20.5f),{{8,8},{8,16},{16,16},{16,8}}});
+    assert(painter.draw(ring.Get(),still,red,{},0));
+    assert(painter.draw(polygon({box(0,0,4,2)}).Get(),{0,2,-2,0,40,10},half,{},0));
+    read();
+    assert(near_(4,10,0,.75f) && near_(4,10,3,.75f) && near_(6,6,0,1) && near_(10,20,3,.5f) && near_(12,12,3,0) && near_(3,10,3,0) && near_(20,10,3,0));
+    assert(near_(36,10,3,.5f) && near_(39,17,0,.5f) && near_(39,18,3,0) && near_(35,12,3,0));
+    // The outline is centered on the edge, round at corners, under its own fill and over earlier glyphs.
+    begin();
+    assert(painter.draw(polygon({box(4,4,30,30)}).Get(),still,red,{},0));
+    assert(painter.draw(polygon({box(20,20,40,40)}).Get(),still,red,blue,8));
+    read();
+    assert(near_(10,10,0,1) && near_(17,25,2,1) && near_(17,25,0,0) && near_(25,25,0,1) && near_(25,25,2,0) && near_(15,25,2,0));
+    assert(near_(42,30,2,1) && near_(44,30,3,0) && near_(43,43,3,0,.05f) && near_(42,42,3,1,.05f));
+    // Curves keep their area.
+    begin();
+    ComPtr<ID2D1EllipseGeometry> circle;
+    ComPtr<ID2D1PathGeometry> round;ComPtr<ID2D1GeometrySink> sink;
+    assert(SUCCEEDED(factory->CreateEllipseGeometry(D2D1_ELLIPSE{{32,32},20.3f,20.3f},&circle)) &&
+           SUCCEEDED(factory->CreatePathGeometry(&round)) && SUCCEEDED(round->Open(&sink)) &&
+           SUCCEEDED(circle->Simplify(D2D1_GEOMETRY_SIMPLIFICATION_OPTION_CUBICS_AND_LINES,nullptr,.01f,sink.Get())) && SUCCEEDED(sink->Close()));
+    assert(painter.draw(round.Get(),still,half,{},0));
+    read();
+    double area=0;
+    for(size_t i=3;i<px.size();i+=4)area+=px[i]*2;
+    assert(std::abs(area-3.14159265*20.3*20.3)<4);
+    // More glyphs than the mask holds, in several flushes and ring buffer turns.
+    for(int pass=0;pass<40;pass++){
+        begin();
+        for(int i=0;i<900;i++){
+            const float x=float(i%60),y=float(i/60);
+            assert(painter.draw(polygon({box(x,y,x+1,y+1),box(x,y,x+1,y+1)}).Get(),still,i%2?red:blue,{},0));
+            // Big ones to fill the mask, hidden by the later small ones.
+            if(i%100==0)assert(painter.draw(polygon({box(-600,-600,0,0)}).Get(),still,red,{},0));
+        }
+        read();
+        for(UINT i=0;i<900;i++)assert(near_(i%60,i/60,i%2?0:2,1) && near_(i%60,i/60,i%2?2:0,0));
+        assert(near_(61,3,3,0));
+    }
+    // Too large for the mask: refused without a trace.
+    begin();
+    assert(!painter.draw(polygon({box(0,0,3000,10)}).Get(),still,red,{},0) && painter.glyphs.empty() && painter.edges.empty());
+    // The host's state survives.
+    dc->OMSetRenderTargets(1,view.GetAddressOf(),nullptr);
+    dc->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+    dc->VSSetShader(painter.glyphVs.Get(),nullptr,0);
+    assert(painter.draw(ring.Get(),still,red,{},0));
+    painter.flush();
+    ComPtr<ID3D11RenderTargetView> bound;ComPtr<ID3D11VertexShader> shader;ComPtr<ID3D11BlendState> blend;
+    D3D11_PRIMITIVE_TOPOLOGY topology{};
+    dc->OMGetRenderTargets(1,&bound,nullptr);
+    dc->OMGetBlendState(&blend,nullptr,nullptr);
+    dc->VSGetShader(&shader,nullptr,nullptr);
+    dc->IAGetPrimitiveTopology(&topology);
+    assert(bound==view && shader==painter.glyphVs && !blend && topology==D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+    dc->ClearState();
+    puts("PASS: text coverage, holes, round outlines, order, curves, mask turnover and host state");
+}
+// The outline taken straight from DirectWrite has to give the segments it gives through Direct2D.
+void testOutlines(){
+    ComPtr<ID2D1Factory> factory;ComPtr<IDWriteFactory> write;ComPtr<IDWriteFontCollection> fonts;
+    assert(SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,factory.GetAddressOf())) &&
+           SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory),reinterpret_cast<IUnknown**>(write.GetAddressOf()))) &&
+           SUCCEEDED(write->GetSystemFontCollection(&fonts)));
+    const D2D1_MATRIX_3X2_F turned{.8f,.6f,-.6f,.8f,31.7f,-12.4f};
+    size_t glyphs=0,segments=0;
+    for(auto name:{L"Yu Gothic UI",L"Segoe UI",L"MS Gothic"}){
+        UINT32 index{};BOOL there{};
+        assert(SUCCEEDED(fonts->FindFamilyName(name,&index,&there)));
+        if(!there)continue;
+        ComPtr<IDWriteFontFamily> family;ComPtr<IDWriteFont> font;ComPtr<IDWriteFontFace> face;
+        assert(SUCCEEDED(fonts->GetFontFamily(index,&family)) &&
+               SUCCEEDED(family->GetFirstMatchingFont(DWRITE_FONT_WEIGHT_NORMAL,DWRITE_FONT_STRETCH_NORMAL,DWRITE_FONT_STYLE_NORMAL,&font)) &&
+               SUCCEEDED(font->CreateFontFace(&face)));
+        for(UINT16 g=0;g<std::min<UINT16>(face->GetGlyphCount(),3000);g++){
+            auto fill=[&](ID2D1PathGeometry* path){
+                ComPtr<ID2D1GeometrySink> sink;
+                assert(SUCCEEDED(path->Open(&sink)) && SUCCEEDED(face->GetGlyphRunOutline(44,&g,nullptr,nullptr,1,FALSE,FALSE,sink.Get())) && SUCCEEDED(sink->Close()));
+            };
+            ComPtr<ID2D1PathGeometry> stored,copy;
+            GlyphOutline direct;
+            assert(SUCCEEDED(factory->CreatePathGeometry(&stored)) && SUCCEEDED(factory->CreatePathGeometry(&copy)));
+            fill(stored.Get());fill(&direct);
+            assert(direct.copyTo(copy.Get()));
+            std::vector<TextPainter::Edge> a,b,c;
+            TextPainter::Flatten x(a,turned),y(b,turned),z(c,turned);
+            assert(SUCCEEDED(stored->Stream(&x)) && SUCCEEDED(copy->Stream(&z)));
+            direct.replay(y);
+            assert(x.valid && y.valid && a.size()==b.size() && a.size()==c.size() &&
+                   (a.empty() || (!memcmp(a.data(),b.data(),a.size()*sizeof a[0]) && !memcmp(a.data(),c.data(),a.size()*sizeof a[0]))));
+            ++glyphs;segments+=a.size();
+        }
+    }
+    assert(segments);
+    printf("PASS: %zu glyph outlines, %zu segments identical with and without Direct2D\n",glyphs,segments);
+}
+void testTags(){
+    TagPattern tag;
+    for(auto p:{L"^@[+-][BIS]+?>",L"^//(?:(?!<//)(.|\n))*?//>",L"^<\\?[^<>]*\\?>$",L"a",L"^(ab)*>",L"^a(b"})assert(!tag.load(p));
+    std::mt19937 random(1);
+    const std::wstring body=L"0123.,,,>>>+-*BISfFgwh#ab\n<\x5b57\x3042 ";
+    size_t matched=0;
+    for(auto p:{L"^\\$([^,>]*)?>",L"^s([*+-]?[0-9.]+)?(?:,([^,>]*))?(?:,([BIS]*))?(?:,([0-9.]+))?>",L"^@([^,>]*)?(?:,([0-9]*)([BIS]*))?>",
+                L"^g(w|h)([+-]?[0-9.]+)?>",L"^r([0-9.]+)?>",L"^p([+-]?[0-9.]+)?(?:,([+-]?[0-9.]+))?(?:,([+-]?[0-9.]+))?>",L"^t(w|h|r)([+-]?[0-9.]+)?>",
+                L"^!([0-9.]+)?([+])?>",L"^w([*]?[0-9.]+)>",L"^c([*]?[0-9.]+)?>",L"^&([^,>]+)(?:,([0-9.]+))?>",L"^#([^,>]*)?(?:,([^,>]*))?>",L"^[0-9a-fA-F]{6}$"}){
+        assert(tag.load(p));
+        const std::wregex expected(p);
+        const wchar_t head=p[1]==L'\\'?p[2]:p[1];
+        for(int i=0;i<40000;i++){
+            std::wstring s;
+            if(head!=L'[')s+=head;
+            for(auto n=random()%14;n--;)s+=body[random()%body.size()];
+            if(random()%2)s+=L'>';
+            if(head==L'[' && random()%2){s.clear();for(int n=6;n--;)s+=L"0123456789abcdefABCDEFg"[random()%23];}
+            const auto first=s.c_str(),last=first+s.size();
+            TagPattern::Range m[TagPattern::groupLimit];
+            std::wcmatch e;
+            const bool found=std::regex_search(first,last,e,expected) && e[0].first==first;
+            assert(tag.match(first,last,m)==found);
+            if(!found)continue;
+            ++matched;
+            assert(int(e.size())==tag.groups);
+            for(int g=0;g<tag.groups;g++)
+                assert(e[g].matched==(m[g].first!=nullptr) && (!e[g].matched || (e[g].first==m[g].first && e[g].second==m[g].last)));
+        }
+    }
+    printf("PASS: %zu control codes matched like std::wregex\n",matched);
+}
+// Stands for the host: a list whose drawing makes a new buffer each time, and the conversion of a material.
+ComPtr<ID3D11DeviceContext> modelContext;
+int hostDraws=0;
+template<int skip>void hostDraw(ModelList* list){
+    BYTE* v[2];
+    memcpy(v,reinterpret_cast<BYTE*>(list)+8,sizeof v);
+    const UINT count=UINT(v[1]-v[0])/40,stride=40-skip,offset=0;
+    std::vector<BYTE> to(count*stride);
+    for(UINT i=0;i<count;i++){
+        memcpy(&to[i*stride],v[0]+i*40,12);
+        memcpy(&to[i*stride+12],v[0]+i*40+12+skip,stride-12);
+    }
+    ComPtr<ID3D11Device> dev;
+    modelContext->GetDevice(&dev);
+    D3D11_BUFFER_DESC d{UINT(to.size()),D3D11_USAGE_DEFAULT,D3D11_BIND_VERTEX_BUFFER};
+    D3D11_SUBRESOURCE_DATA data{to.data()};
+    ComPtr<ID3D11Buffer> b;
+    assert(SUCCEEDED(dev->CreateBuffer(&d,&data,&b)));
+    modelContext->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    modelContext->IASetVertexBuffers(0,1,b.GetAddressOf(),&stride,&offset);
+    modelContext->Draw(count,0);
+    ++hostDraws;
+}
+void testModels(ID3D11Device* dev){
+    dev->GetImmediateContext(&modelContext);
+    const void* functions[25]{nullptr,nullptr,reinterpret_cast<const void*>(&hostDraw<12>),reinterpret_cast<const void*>(&hostDraw<0>)};
+    const void* second[25]; // the kind of list with a picture
+    memcpy(second,functions,sizeof second);
+    struct HostVertex { float position[3],normal[3],rest[4]; };
+    struct HostList { const void* const* table; std::vector<HostVertex> vertices; };
+    static_assert(sizeof(HostList)==32);
+    struct Material { std::vector<ModelVertex> vertices; BYTE rest[0x68-24]; };
+    static_assert(sizeof(Material)==0x68);
+    const auto convert=[](const ModelVertex* first,const ModelVertex* last,bool textured){
+        std::vector<HostVertex> to;
+        for(auto v=first;v!=last;v++){
+            HostVertex h{{},{},{.25f,.5f,.75f,1}};
+            memcpy(h.position,v->position,12);memcpy(h.normal,v->normal,12);
+            if(textured){h.rest[0]=v->uv[0];h.rest[1]=v->uv[1];h.rest[2]=1;h.rest[3]=0;}
+            to.push_back(h);
+        }
+        return to;
+    };
+    auto source=std::make_shared<std::vector<Material>>(4);
+    float n=0;
+    for(int m:{0,2,3})for(int i=0;i<(m==2?3:300);i++){
+        ModelVertex v;
+        for(auto& f:reinterpret_cast<float(&)[8]>(v))f=n++;
+        (*source)[m].vertices.push_back(v);
+    }
+    Models models;
+    const auto before=modelBytes.load();
+    auto model=models.get(source,sizeof(Material));
+    assert(model && models.get(source,sizeof(Material))==model && modelBytes>before);
+    std::vector<BYTE> pictures[2];
+    for(int pass=0;pass<4;pass++){
+        size_t at=0;
+        auto part=static_cast<const Material*>(model->standIn[0]);
+        assert(static_cast<const Material*>(model->standIn[1])==part+4);
+        for(int m:{0,2,3}){
+            model->skipEmpty(at);
+            assert(at==m*sizeof(Material));
+            const ModelVertex* range[2];
+            memcpy(range,&part[m],sizeof range);
+            assert(range[1]-range[0]==3 && part[1].vertices.empty());
+            const bool textured=m==3 && pass>1; // the picture appears later
+            HostList made{(textured?second:functions)+1,convert(range[0],range[1],textured)};
+            bool right=true;
+            auto whole=model->list(at,&made,textured,[]{return modelContext.Get();},right);
+            assert(right && !whole==(m==2));
+            at+=sizeof(Material);
+            if(!whole)continue;
+            const auto expected=convert((*source)[m].vertices.data(),(*source)[m].vertices.data()+300,textured);
+            BYTE* v[2];
+            memcpy(v,static_cast<BYTE*>(whole.get())+8,sizeof v);
+            assert(size_t(v[1]-v[0])==expected.size()*sizeof(HostVertex) && !memcmp(v[0],expected.data(),v[1]-v[0]));
+            const auto table=*static_cast<void(***)(void*)>(whole.get());
+            for(int which=1;which<3;which++){
+                hostDraws=0;
+                table[which](whole.get());
+                // Made once for each list and drawing function.
+                assert(hostDraws==(pass==0 || (textured && pass==2)));
+                ComPtr<ID3D11Buffer> b;
+                UINT stride{},offset{};
+                modelContext->IAGetVertexBuffers(0,1,&b,&stride,&offset);
+                D3D11_BUFFER_DESC d{};
+                b->GetDesc(&d);
+                assert(stride==(which==1?28u:40u) && !offset && d.ByteWidth==300*stride);
+            }
+        }
+    }
+    model.reset();
+    source.reset(); // the host drops a model from its cache
+    models.clear(false);
+    assert(modelBytes==before);
+    // Too large to keep: nothing is touched and the host draws as usual.
+    auto huge=std::make_shared<std::vector<Material>>(1);
+    (*huge)[0].vertices.resize(3);
+    modelBytes+=mostModelBytes;
+    assert(!models.get(huge,sizeof(Material)));
+    modelBytes-=mostModelBytes;
+    modelContext->ClearState();modelContext->Flush();modelContext.Reset();
+    puts("PASS: model vertices converted like the host, sent once and released with the model");
+}
+// The builds kept next to AviHook: everything has to be found in the ones that are supported, and nothing be
+// accepted in the older ones, whose preview code differs.
+void testBuilds(){
+    namespace fs=std::filesystem;
+    const fs::path versions=fs::path(__FILE__).parent_path()/".."/".."/"AviHook"/"versions";
+    std::error_code e;
+    int supported=0,refused=0;
+    for(auto& folder:fs::directory_iterator(fs::exists(versions,e)?versions:fs::path("../../AviHook/versions"),e)){
+        const auto image=nsb::Image::fromFile((folder.path()/"aviutl2.exe").c_str());
+        if(!image)continue;
+        const auto version=folder.path().filename().string();
+        const bool found=host::find(*image);
+        assert(found==(version>="2.1.21"));
+        if(found){
+            supported++;
+            assert(!version.starts_with("2.1.22") || std::all_of(std::begin(host::places),std::end(host::places),[](auto& p){return host::rva(p.name)==p.name;}));
+            assert(host::entry(*image,0x1f0c40).starts_with("48 89 5C 24 18 55 56 57 48 83 EC 50 48 8B 05"));
+        }
+        else refused++;
+    }
+    printf("%s: %d AviUtl2 builds resolved, %d older ones refused\n",supported?"PASS":"SKIP",supported,refused);
+}
 int main(){
+    testBuilds();
+    testTags();
+    testOutlines();
     testVisibility();
     ComPtr<ID3D11Device> dev;
     assert(SUCCEEDED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&dev,nullptr,nullptr)));
     testQueue(dev.Get());
     testResize(dev.Get());
-    testProxy(dev.Get());
     testFigures(dev.Get());
     testOddFootprint(dev.Get());
+    testTexts(dev.Get());
+    testModels(dev.Get());
 }

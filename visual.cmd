@@ -16,6 +16,8 @@ fxc /nologo /T cs_5_0 /E paintBands /O3 /Fh paintBands.h /Vn bandCode %src%\figu
 if "%src%"=="..\.." (
 fxc /nologo /T cs_5_0 /E paintClip /O3 /Fh paintClip.h /Vn clipCode %src%\figures.hlsl || exit /b 1
 fxc /nologo /T cs_5_0 /E paintBandsClip /O3 /Fh paintBandsClip.h /Vn clipBandCode %src%\figures.hlsl || exit /b 1
+for %%s in (fillEdge strokeEdge glyph) do fxc /nologo /T vs_5_0 /E %%s /O3 /Fh %%s.h /Vn %%sCode %src%\text.hlsl || exit /b 1
+for %%s in (fillArea strokeArea glyphColor) do fxc /nologo /T ps_5_0 /E %%s /O3 /Fh %%s.h /Vn %%sCode %src%\text.hlsl || exit /b 1
 )
 set "CL=/nologo /std:c++20 /MT /O2 /utf-8 /EHsc /W4 /wd4828 /DNOMINMAX /DUNICODE /D_UNICODE /DPREVIEW_PIXEL_CHECK /I. /I%src% /I"%kit%\include" /I"%AVIUTL2_SDK%""
 if "%1"=="whole" set "CL=%CL% /DPREVIEW_UNCLIPPED"

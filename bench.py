@@ -4,9 +4,10 @@ Runs as a stdio MCP server (no arguments) or once from the command line:
     python bench.py run spec.json        (spec.json or "-" for stdin)
 It installs build/PreviewDirect.aux2, opens a project, plays it through the
 host's own menu commands (so the window can stay in the background) and
-returns the rows the plugin appended to PreviewTrial/bench.csv.
+returns the rows the plugin appended to PreviewTrial/bench.csv. It fails instead
+if the host logged an error, such as an object it could not load.
 """
-import csv, ctypes, json, os, shutil, subprocess, sys, time
+import csv, ctypes, json, os, re, shutil, subprocess, sys, time
 from ctypes import wintypes
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -18,6 +19,7 @@ PLUGIN = os.path.join(TRIAL, "data", "Plugin", "PreviewDirect.aux2")
 BUILD = os.path.join(ROOT, "build", "PreviewDirect.aux2")
 METER = os.path.join(ROOT, "build", "PreviewMeter.aux2")
 METER_CSV = os.path.join(TRIAL, "meter.csv")
+LOG = os.path.join(TRIAL, "data", "Log")
 PLAY = ["表示", "プレビュー再生", "プレビュー再生・停止"]
 STANDARD = ["設定", "プラグイン設定", "AviStudio メイン画面を切り替え"]
 
@@ -117,6 +119,31 @@ def numbers(row):
             except ValueError:
                 out[key] = value
     return out
+
+
+def logs():
+    return set(os.listdir(LOG)) if os.path.isdir(LOG) else set()
+
+
+def check_loaded(old_logs):
+    """Raise if the host failed to load an object, effect or media file since old_logs was taken.
+
+    It then plays what is left of the project, so the numbers would look fine but measure something else.
+    """
+    # The host creates a log only once it has something to write, so no log means no error
+    # as long as errors are logged at all (levels 1 to 4).
+    with open(os.path.join(TRIAL, "data", "aviutl2.ini"), encoding="utf-8", errors="replace") as f:
+        level = re.search(r"^FileLogLevel=(\d+)", f.read(), re.M)
+    if level and not 1 <= int(level.group(1)) <= 4:
+        raise RuntimeError(f"FileLogLevel={level.group(1)} in data/aviutl2.ini hides load failures; set it to 4")
+    errors = []
+    for name in sorted(logs() - old_logs):
+        with open(os.path.join(LOG, name), encoding="cp932", errors="replace") as f:
+            # An entry can span lines; each one starts with its date.
+            errors += [" ".join(e.split()) for e in re.split(r"\n(?=\[\d)", f.read()) if "[ERROR]" in e]
+    if errors:
+        raise RuntimeError(f"the host reported {len(errors)} error(s), nothing was measured:\n" +
+                           "\n".join(e[:300] for e in errors[:5]))
 
 
 def running():
@@ -300,6 +327,7 @@ def run(project, plays, standard=True, plugin=BUILD, timeout=120, settle=3, mete
         plugin = METER
     if plugin:
         shutil.copyfile(plugin, PLUGIN)
+    old_logs = logs()
     # Keep the host off this process's stdio, which carries the MCP stream.
     proc = subprocess.Popen([EXE, project], cwd=TRIAL, stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -307,11 +335,13 @@ def run(project, plays, standard=True, plugin=BUILD, timeout=120, settle=3, mete
     try:
         hwnd = main_window(proc.pid)
         time.sleep(settle)
-        if standard:
+        check_loaded(old_logs)
+        if standard and os.path.exists(os.path.join(TRIAL, "data", "Plugin", "AviStudio.aux2")):
             command(hwnd, STANDARD)
             time.sleep(1.5)
         for play in plays:
             row = play_once(hwnd, play, timeout, METER_CSV if meter else CSV, proc.pid)
+            check_loaded(old_logs)  # media and scripts can also fail while playing
             row["label"] = play.get("label", "")
             results.append(row)
             time.sleep(play.get("pause", 1.0))
@@ -320,6 +350,7 @@ def run(project, plays, standard=True, plugin=BUILD, timeout=120, settle=3, mete
     finally:
         if proc.poll() is None:
             proc.kill()
+            proc.wait(timeout=20)  # the next run starts by checking that this one is gone
     return {"project": os.path.basename(project), "rows": results}
 
 
@@ -346,7 +377,7 @@ TOOL = {
                     "type": "object",
                     "properties": {
                         "label": {"type": "string"},
-                        "options": {"type": "object", "description": "direct, proxy, seed, recover: 0 or 1"},
+                        "options": {"type": "object", "description": "direct, figures, texts, outlines, patterns, tags, ahead, blocks, stills, wait, seed, recover, clock (fills gpu_ms, off by default): 0 or 1"},
                         "before": {"type": "array", "items": {"type": "array", "items": {"type": "string"}},
                                    "description": "Menu paths to run before playing, e.g. [[\"編集\",\"キャッシュを破棄\"]]"},
                         "events": {"type": "array", "items": {"type": "object"},
