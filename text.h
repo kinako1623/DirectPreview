@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <vector>
+#include "textures.h"
 #include "fillEdge.h"
 #include "fillArea.h"
 #include "strokeEdge.h"
@@ -258,7 +259,8 @@ struct TextPainter {
         if(cursor+edgeBytes+glyphBytes>ringBytes)cursor=0;
         Ptr<ID3D11RenderTargetView> output;
         D3D11_MAPPED_SUBRESOURCE m{};
-        if(SUCCEEDED(device->CreateRenderTargetView(target,nullptr,&output)) &&
+        views.get(target,output.GetAddressOf(),[&](auto out){device->CreateRenderTargetView(target,nullptr,out);});
+        if(output &&
            SUCCEEDED(dc->Map(ring.Get(),0,cursor?D3D11_MAP_WRITE_NO_OVERWRITE:D3D11_MAP_WRITE_DISCARD,0,&m))){
             memcpy(static_cast<BYTE*>(m.pData)+cursor,edges.data(),edgeBytes);
             memcpy(static_cast<BYTE*>(m.pData)+cursor+edgeBytes,glyphs.data(),glyphBytes);

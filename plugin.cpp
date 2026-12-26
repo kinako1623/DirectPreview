@@ -142,9 +142,20 @@ struct FigureBuffer {
     void* service;
     UINT w,h,format,reserved;
     ID3D11Texture2D* texture;
-    BYTE tail[0x48];
+    D3D11_TEXTURE2D_DESC desc;
+    UINT pad2;
+    ID3D11RenderTargetView* target;
+    ID3D11ShaderResourceView* resource;
+    ID3D11UnorderedAccessView* access;
 };
-static_assert(offsetof(Figure,kind)==0x48 && offsetof(FigureBuffer,texture)==0x38 && sizeof(FigureBuffer)==0x88);
+static_assert(offsetof(Figure,kind)==0x48 && offsetof(FigureBuffer,texture)==0x38 && offsetof(FigureBuffer,target)==0x70 && sizeof(FigureBuffer)==0x88);
+void* hostAlloc(size_t size){return reinterpret_cast<void*(*)(size_t)>(host::at<0x2eb4c4>())(size);}
+FigureBuffer* newBuffer(UINT w,UINT h,UINT format){
+    const auto memory=hostAlloc(sizeof(FigureBuffer));
+    memset(memory,0,sizeof(FigureBuffer));
+    return reinterpret_cast<FigureBuffer*(*)(void*,UINT,UINT,UINT)>(host::at<0x1f4850>())(memory,w,h,format);
+}
+ID3D11DeviceContext* hostContext(){return *reinterpret_cast<ID3D11DeviceContext**>(*reinterpret_cast<BYTE* const*>(host::at<0x5c2918>())+0x110);}
 using DrawFigure=FigureBuffer**(*)(Figure*,FigureBuffer**,void*,UINT,UINT,const float*,float,BYTE,UINT);
 DrawFigure drawOriginal{};
 // A draw has no transform of its own. Keep the input context only within
@@ -289,10 +300,7 @@ FigureBuffer** drawFigure(Figure* shape,FigureBuffer** out,void* scene,UINT w,UI
            && SUCCEEDED(outline.Close())){
             std::lock_guard lock(figureGate);
             auto allocate=[&]{
-                auto memory=reinterpret_cast<void*(*)(size_t)>(host::at<0x2eb4c4>())(sizeof(FigureBuffer));
-                memset(memory,0,sizeof(FigureBuffer));
-                auto make=reinterpret_cast<FigureBuffer*(*)(void*,UINT,UINT,UINT)>(host::at<0x1f4850>());
-                *out=make(memory,w,h,DXGI_FORMAT_R16G16B16A16_FLOAT);
+                *out=newBuffer(w,h,DXGI_FORMAT_R16G16B16A16_FLOAT);
                 return (*out)->texture;
             };
             const bool painted=watching && painter.paint(dc,outline.data,allocate,clip);
@@ -497,7 +505,7 @@ uint64_t searchTag(const wchar_t* first,const wchar_t* stop,MatchResults* out,co
         preview::TagPattern::Range m[preview::TagPattern::groupLimit];
         // std::wregex gives up on very long texts. Leave those to it.
         if(tag && tag->match(first,stop,m) && m[0].last-first<200){
-            const auto all=static_cast<SubMatch*>(reinterpret_cast<void*(*)(size_t)>(host::at<0x2eb4c4>())(tag->groups*sizeof(SubMatch)));
+            const auto all=static_cast<SubMatch*>(hostAlloc(tag->groups*sizeof(SubMatch)));
             for(int i=0;i<tag->groups;i++)all[i]=m[i].first?SubMatch{m[i].first,m[i].last,1}:SubMatch{stop,stop,0};
             const auto end=m[0].last;
             *out={first,1,all,all+tag->groups,all+tag->groups,{first,first,0},{end,stop,end!=stop},{stop,stop,0}};
@@ -638,7 +646,7 @@ void output(BYTE* context,void* target,void* picture){
     draw->model->skipEmpty(draw->at);
     bool right=true;
     auto whole=draw->model->list(draw->at,shape.get(),picture!=nullptr,
-        []{return *reinterpret_cast<ID3D11DeviceContext**>(*reinterpret_cast<BYTE* const*>(host::at<0x5c2918>())+0x110);},right);
+        hostContext,right);
     draw->at+=materialSize;
     if(!right)keepModels=false;
     if(!whole)return outputOriginal(context,target,picture);
@@ -646,6 +654,106 @@ void output(BYTE* context,void* target,void* picture){
     outputOriginal(context,target,picture);
     whole.swap(shape);
 }
+// For a blend mode the host copies the whole frame before each draw, and its shaders read from that copy only the
+// pixel they are about to write. Copy the part the picture lands on.
+std::atomic<bool> copyParts{true};
+struct Landing { const float* matrix; const FigureBuffer* picture; };
+thread_local Landing drawing{};
+using DrawObject=uint64_t(*)(BYTE*,BYTE*,BYTE*,FigureBuffer*);
+DrawObject objectOriginal{};
+uint64_t drawObject(BYTE* effect,BYTE* context,BYTE* target,FigureBuffer* picture){
+    struct Restore { Landing prev; ~Restore(){drawing=prev;} } restore{drawing};
+    // The host fills in the matrix before it copies the frame. Other shapes than a plain rectangle stay with the host.
+    drawing={reinterpret_cast<const float*>(field<BYTE*>(effect,0x20)+0x1030),field<void*>(context,0x118)?nullptr:picture};
+    return objectOriginal(effect,context,target,picture);
+}
+using CopyFrame=FigureBuffer**(*)(BYTE*,FigureBuffer**,uint64_t,double);
+CopyFrame frameOriginal{};
+FigureBuffer** copyFrame(BYTE* target,FigureBuffer** out,uint64_t asIs,double d){
+    preview::Area area;
+    const UINT w=field<UINT>(target,8),h=field<UINT>(target,12);
+    if(_ReturnAddress()!=host::at<0x1370c8>() || !copyParts || !drawing.picture || !(asIs&0xff) || field<UINT>(target,0x14)!=1 ||
+       !preview::landing(drawing.matrix,drawing.picture->w,drawing.picture->h,w,h,area))return frameOriginal(target,out,asIs,d);
+    *out=newBuffer(w,h,field<UINT>(field<BYTE*>(target),0x138));
+    if(area.left<area.right && area.top<area.bottom){
+        const D3D11_BOX box{area.left,area.top,0,area.right,area.bottom,1};
+        hostContext()->CopySubresourceRegion((*out)->texture,0,area.left,area.top,0,field<ID3D11Texture2D*>(target,0x20),0,&box);
+    }
+    return out;
+}
+// Every still picture object gets a copy of the cached picture in full size. Share the cached one instead. The host
+// writes through a target or access view, a Direct2D surface or copyRegion, and hands textures out to filter
+// plugins. Each of them goes through ownCopy first.
+std::atomic<bool> shareStills{true};
+preview::Shares shares;
+void ownCopy(FigureBuffer* b){
+    if(!b || !b->texture || !shares.has(b->texture))return;
+    struct { ID3D11Texture2D* texture; D3D11_TEXTURE2D_DESC desc; } made{nullptr,b->desc};
+    const auto desc=b->desc;
+    reinterpret_cast<void(*)(void*,const D3D11_TEXTURE2D_DESC*,const void*,double)>(host::at<0x2006b0>())(&made,&desc,nullptr,0);
+    const auto old=std::exchange(b->texture,made.texture);
+    if(b->resource)std::exchange(b->resource,nullptr)->Release();
+    hostContext()->CopyResource(b->texture,old);
+    shares.leave(old);
+    old->Release();
+}
+using CloneBuffer=FigureBuffer**(*)(FigureBuffer*,FigureBuffer**,double);
+CloneBuffer cloneOriginal{};
+using MakeView=void(*)(FigureBuffer*,void*,void*,void*);
+MakeView resourceOriginal{},targetOriginal{},accessOriginal{};
+FigureBuffer** cloneBuffer(FigureBuffer* from,FigureBuffer** out,double d){
+    const auto site=_ReturnAddress();
+    // A script that draws with a blend mode copies its target here and at once a second time in the same way.
+    if(site==host::at<0x137665>() && copyParts){*out=newBuffer(from->w,from->h,from->format);return out;}
+    if(site!=host::at<0x291ea>() || !shareStills || !from->texture)return cloneOriginal(from,out,d);
+    if(!from->resource)reinterpret_cast<MakeView>(host::at<0x1f5510>())(from,nullptr,nullptr,nullptr);
+    const auto made=static_cast<FigureBuffer*>(hostAlloc(sizeof(FigureBuffer)));
+    *made=*from;
+    made->target=nullptr;made->access=nullptr;
+    if(made->resource)made->resource->AddRef();
+    shares.add(made->texture);
+    *out=made;
+    return out;
+}
+using ReleaseTexture=uint64_t(*)(ID3D11Texture2D**,void*,double,double);
+ReleaseTexture releaseOriginal{};
+uint64_t releaseTexture(ID3D11Texture2D** at,void* b,double c,double d){
+    if(!*at)return releaseOriginal(at,b,c,d);
+    if(shares.leave(*at))return std::exchange(*at,nullptr)->Release();
+    if(!preview::views.on)return releaseOriginal(at,b,c,d);
+    // What the host's store of released textures does not take or drops for it is gone.
+    const auto service=*reinterpret_cast<BYTE* const*>(host::at<0x5c2918>());
+    const auto desc=field<D3D11_TEXTURE2D_DESC>(at,8);
+    const auto before=field<uint64_t>(service,0x100);
+    const auto result=releaseOriginal(at,b,c,d);
+    const auto gone=int64_t(before+uint64_t(desc.Width)*desc.Height*8-field<uint64_t>(service,0x100));
+    if(gone>0)preview::views.released(gone);
+    return result;
+}
+void resourceView(FigureBuffer* b,void* x,void* y,void* z){
+    preview::views.get(b->texture,&b->resource,[&](auto){resourceOriginal(b,x,y,z);});
+}
+void targetView(FigureBuffer* b,void* x,void* y,void* z){
+    ownCopy(b);
+    preview::views.get(b->texture,&b->target,[&](auto){targetOriginal(b,x,y,z);});
+}
+void accessView(FigureBuffer* b,void* x,void* y,void* z){
+    ownCopy(b);
+    preview::views.get(b->texture,&b->access,[&](auto){accessOriginal(b,x,y,z);});
+}
+using GetSurface=void*(*)(void*,FigureBuffer*,double);
+GetSurface surfaceOriginal{};
+void* getSurface(void* out,FigureBuffer* b,double d){ownCopy(b);return surfaceOriginal(out,b,d);}
+using CopyRegion=void(*)(FigureBuffer*,FigureBuffer*,int,int,int,int);
+CopyRegion regionOriginal{};
+void copyRegion(FigureBuffer* to,FigureBuffer* from,int x,int y,int w,int h){ownCopy(to);regionOriginal(to,from,x,y,w,h);}
+using DescribeInput=void(*)(void*,void*,void*,void*,FigureBuffer*); // just before a filter plugin gets its picture
+DescribeInput inputOriginal{};
+void describeInput(void* effect,void* context,void* a,void* b,FigureBuffer* picture){ownCopy(picture);inputOriginal(effect,context,a,b,picture);}
+using NamedPicture=FigureBuffer*(*)(void*,uint64_t,uint64_t);
+NamedPicture sourceOriginal{},resultOriginal{};
+FigureBuffer* sourcePicture(void* name,uint64_t a,uint64_t b){const auto p=sourceOriginal(name,a,b);ownCopy(p);return p;}
+FigureBuffer* resultPicture(void* name,uint64_t a,uint64_t b){const auto p=resultOriginal(name,a,b);ownCopy(p);return p;}
 // The host shows each picture on time by polling the clock on the UI thread for up to 16 ms while it
 // holds the playback lock, which also keeps the render thread from queuing finished pictures.
 // Shrink that window to 1 ms and sleep through the rest without the lock.
@@ -950,6 +1058,7 @@ uintptr_t displayFrame(void* target,void* image) {
     }
     return ret;
 }
+std::atomic<bool> keepViews{true};
 // Benchmark only: key=value lines in PreviewBench.flag, applied when a playback starts.
 void loadBench(){
     std::ifstream f(csv.parent_path()/L"PreviewBench.flag");
@@ -976,11 +1085,15 @@ void loadBench(){
         else if(key=="blocks")reuseBlocks=on;
         else if(key=="stills")countOnce=on;
         else if(key=="models")keepModels=on;
+        else if(key=="parts")copyParts=on;
+        else if(key=="shares")shareStills=on;
+        else if(key=="views")keepViews=on;
 #ifdef PREVIEW_PIXEL_CHECK
         else if(key=="verify")bench.verify=on;
 #endif
     }
 }
+bool viewsReady=false;
 void onState(void*) {
     bool playing=editor->get_edit_state()==EDIT_HANDLE::EDIT_STATE_PLAY;
     EDIT_INFO info{};
@@ -989,6 +1102,7 @@ void onState(void*) {
     if(playing)frameMs=info.rate>0?1000.*info.scale/info.rate:0;
     if(playing && !csv.empty())loadBench();
     watching=playing;
+    preview::views.on=playing && keepViews && viewsReady;
     if(!playing && stats.requests) {
         previous=stats;
         if(!csv.empty()) {
@@ -1020,6 +1134,7 @@ void onState(void*) {
         }
     }
     if(!playing){
+        preview::views.clear();
         painter={};textPainter={};
         {std::lock_guard hold(movies.lock);movies.shown.clear();}
         {std::lock_guard hold(blocks.lock);blocks.clear();}
@@ -1095,6 +1210,27 @@ bool install() try {
         hook(0x24c60,getModel,getModelOriginal);
         hook(0x1e7090,drawModel,drawModelOriginal);
         hook(0x294300,output,outputOriginal);
+    }
+    const bool sameDraw=same({0x136ca0},0x7e0) && same({0x1f2b30},0x100) && same({0x1f4850,0x2eb4c4});
+    if(sameDraw){
+        hook(0x136ca0,drawObject,objectOriginal);
+        hook(0x1f2b30,copyFrame,frameOriginal);
+    }
+    copyParts=sameDraw;
+    const bool sameBuffers=same({0x29090},0x3b0) && same({0x137490},0x2f0) && same({0x1f50a0,0x200870,0x2006b0,0x1f5510,0x1f55f0,0x1f56c0,
+        0x1ebc40,0x1f4fe0,0x237580,0x23ca10,0x23d680,0x2eb4c4,0x1f4850});
+    shareStills=viewsReady=sameBuffers;
+    if(sameBuffers){
+        hook(0x1f50a0,cloneBuffer,cloneOriginal);
+        hook(0x200870,releaseTexture,releaseOriginal);
+        hook(0x1f5510,resourceView,resourceOriginal);
+        hook(0x1f55f0,targetView,targetOriginal);
+        hook(0x1f56c0,accessView,accessOriginal);
+        hook(0x1ebc40,getSurface,surfaceOriginal);
+        hook(0x1f4fe0,copyRegion,regionOriginal);
+        hook(0x237580,describeInput,inputOriginal);
+        hook(0x23ca10,sourcePicture,sourceOriginal);
+        hook(0x23d680,resultPicture,resultOriginal);
     }
     const bool sameWait=same({0x28ba70,0x28bbd8,0x28bc0c,0x28bc34,0x28bca2,0x28bd00,0x28be2e,0x2df918,0x2df920}) && same({0x4c6f98},8);
     waitTimer=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);
@@ -1214,7 +1350,7 @@ void openSettings(HWND w,HINSTANCE module){
 }
 EXTERN_C __declspec(dllexport) DWORD RequiredVersion(){return 2012100;}
 EXTERN_C __declspec(dllexport) COMMON_PLUGIN_TABLE* GetCommonPluginTable(){
-    static COMMON_PLUGIN_TABLE info{L"PreviewDirect",L"PreviewDirect 0.13.0 プレビュー再生と入れ子シーンの高速化"};
+    static COMMON_PLUGIN_TABLE info{L"PreviewDirect",L"PreviewDirect 0.14.0 プレビュー再生と入れ子シーンの高速化"};
     return &info;
 }
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* handle){nsb::logger=handle;}

@@ -5,6 +5,7 @@
 #include <wrl/client.h>
 #include <cmath>
 #include "visibility.h"
+#include "textures.h"
 #include "paint.h"
 #include "paintBands.h"
 #include "paintClip.h"
@@ -218,7 +219,7 @@ struct FigurePainter {
         nextOffset=offset+aligned;
         ID3D11Texture2D* output=allocate();
         Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> outputView;
-        if(output)owner->CreateUnorderedAccessView(output,nullptr,&outputView);
+        if(output)views.get(output,outputView.GetAddressOf(),[&](auto out){owner->CreateUnorderedAccessView(output,nullptr,out);});
         ID3D11UnorderedAccessView* destination=outputView?outputView.Get():view.Get();
         if(crop){
             const float clear[4]{};

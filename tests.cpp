@@ -206,6 +206,86 @@ void testVisibility(){
     assert(visible && partial && outside);
     puts("PASS: screen edges, camera pan, flipped axes, eye-plane crossing and perspective samples");
 }
+void testLanding(){
+    // A pinhole camera 1024 away from the plane, like the host's. A row for each output.
+    std::mt19937 random(3);
+    auto number=[&](float lo,float hi){return std::uniform_real_distribution<float>(lo,hi)(random);};
+    int inside=0,behind=0;
+    for(int i=0;i<4000;i++){
+        const float a=number(0,6.3f),b=number(-1.5f,1.5f),x=number(-1500,1500),y=number(-900,900),z=number(-1200,1500),s=number(.05f,3);
+        const float right[3]{std::cos(a)*std::cos(b)*s,std::sin(a)*std::cos(b)*s,std::sin(b)*s},down[3]{-std::sin(a)*s,std::cos(a)*s,0};
+        float m[16]{};
+        auto row=[&](int k,float dx,float dy,float dz,float d){
+            m[k*4]=right[0]*dx+right[1]*dy+right[2]*dz;m[k*4+1]=down[0]*dx+down[1]*dy+down[2]*dz;m[k*4+3]=x*dx+y*dy+z*dz+d;
+        };
+        row(0,1.f/960,0,0,0);row(1,0,-1.f/540,0,0);row(3,0,0,1.f/1024,1);
+        const UINT w=1+random()%400,h=1+random()%300;
+        Area area{};
+        if(!landing(m,w,h,1920,1080,area)){++behind;continue;}
+        assert(area.left<=area.right && area.right<=1920 && area.top<=area.bottom && area.bottom<=1080);
+        for(int v=0;v<=20;v++)for(int u=0;u<=20;u++){
+            const float px=(u/20.f-.5f)*w,py=(v/20.f-.5f)*h;
+            const auto out=[&](int k){return px*m[k*4]+py*m[k*4+1]+m[k*4+3];};
+            const float sx=(out(0)/out(3)+1)*960,sy=(1-out(1)/out(3))*540;
+            if(sx<0 || sy<0 || sx>=1920 || sy>=1080)continue;
+            ++inside;
+            assert(UINT(sx)>=area.left && UINT(sx)<area.right && UINT(sy)>=area.top && UINT(sy)<area.bottom);
+        }
+    }
+    assert(inside>100000 && behind);
+    puts("PASS: the copied part of the frame holds every pixel of tilted and distant pictures");
+}
+void testTextures(ID3D11Device* dev){
+    const auto make=[&](UINT side){
+        D3D11_TEXTURE2D_DESC d{side,side,1,1,DXGI_FORMAT_R16G16B16A16_FLOAT,{1,0},D3D11_USAGE_DEFAULT,
+            D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_RENDER_TARGET|D3D11_BIND_UNORDERED_ACCESS};
+        ComPtr<ID3D11Texture2D> t;
+        assert(SUCCEEDED(dev->CreateTexture2D(&d,nullptr,&t)));
+        return t;
+    };
+    const auto references=[](IUnknown* p){p->AddRef();return p->Release();};
+    // The owner and two users. Only the last one to go may hand the texture on.
+    Shares shared;
+    auto t=make(8);
+    shared.add(t.Get());shared.add(t.Get());
+    assert(references(t.Get())==3 && shared.has(t.Get()));
+    assert(shared.leave(t.Get()));t->Release();
+    assert(shared.leave(t.Get()));t->Release();
+    assert(!shared.has(t.Get()) && !shared.leave(t.Get()) && references(t.Get())==1);
+    Views kept;
+    int made=0;
+    const auto shader=[&](ID3D11Texture2D* p){
+        ComPtr<ID3D11ShaderResourceView> v;
+        kept.get(p,v.GetAddressOf(),[&](auto out){++made;dev->CreateShaderResourceView(p,nullptr,out);});
+        return v;
+    };
+    const auto target=[&](ID3D11Texture2D* p){
+        ComPtr<ID3D11RenderTargetView> v;
+        kept.get(p,v.GetAddressOf(),[&](auto out){++made;dev->CreateRenderTargetView(p,nullptr,out);});
+        return v;
+    };
+    assert(shader(t.Get())!=shader(t.Get()) && made==2 && !kept.size()); // off: always new
+    kept.on=true;made=0;
+    const auto first=shader(t.Get());
+    assert(shader(t.Get())==first && target(t.Get())==target(t.Get()) && made==2 && kept.size()==1);
+    // Without the host's own reference the texture goes once enough was released, and only then.
+    auto other=make(8);
+    shader(other.Get());
+    auto gone=other.Get();
+    gone->AddRef();
+    other.Reset();
+    kept.released(1<<20);
+    assert(kept.size()==2 && references(gone)==2);
+    gone->Release();
+    kept.released(64<<20);
+    assert(kept.size()==1 && shader(t.Get())==first);
+    ComPtr<ID3D11UnorderedAccessView> none;
+    kept.get(make(8).Get(),none.GetAddressOf(),[](auto){});
+    assert(!none && kept.size()==1);
+    kept.clear();
+    assert(!kept.size() && references(t.Get())==1);
+    puts("PASS: shared pictures and kept views are let go with their texture");
+}
 void testFigures(ID3D11Device* dev){
     FigurePainter painter;
     ComPtr<ID3D11DeviceContext> dc;
@@ -625,10 +705,12 @@ int main(){
     testTags();
     testOutlines();
     testVisibility();
+    testLanding();
     ComPtr<ID3D11Device> dev;
     assert(SUCCEEDED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&dev,nullptr,nullptr)));
     testQueue(dev.Get());
     testResize(dev.Get());
+    testTextures(dev.Get());
     testFigures(dev.Get());
     testOddFootprint(dev.Get());
     testTexts(dev.Get());
