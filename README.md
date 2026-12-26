@@ -653,7 +653,16 @@ figures.csv の figures が 1 のときに新方式を使用します。draws �
 
 実機での計測には bench.py を使います。AviUtl2 の試験用コピーを直下の PreviewTrial に置くか、環境変数 PREVIEW_TRIAL で場所を指定します。オブジェクト、効果、素材の読み込みに失敗すると、AviUtl2 は残りだけを再生します。bench.py は本体のログを調べ、エラーがあれば内容を表示して計測を中止します。計測では同じ区間を続けて再生し、初回の値も残します。2 回目以降だけが速い場合は、描画結果の使い回しを疑ってください。GPU の処理時間は、オプションの clock を 1 にした場合だけ測ります。測定中は NVIDIA のドライバーが描画 1 回ごとに約 1 KB のメモリーを残すため、メモリー使用量とは別に測ってください。
 
-Visual Studio 2026 Community の MSVC x64、Windows SDK の fxc、AviUtl2 SDK、AviHook の配布ライブラリを用意して build.cmd を実行します。隣のフォルダーにある NestedSceneBoost のソースも使います。必要に応じて AVIHOOK、NESTED、AVIUTL2_SDK を設定します。ビルド時に実際の GPU で縮小、画素値、別デバイスへの画像共有、フレームのスキップ後の再利用、表示サイズへの変換を検証します。
+Visual Studio の C++ ツール、Windows SDK、CMake、Ninja を用意し、AviHook と NestedSceneBoost を隣のフォルダーに置いて build.cmd を実行します。AviHook のライブラリもソースから作ります。AviUtl2 SDK のヘッダーは sdk フォルダーに含めました。別の場所のものを使う場合は AVIHOOK、NESTED、AVIUTL2_SDK を設定します。ビルド時に実際の GPU で縮小、画素値、別デバイスへの画像共有、フレームのスキップ後の再利用、表示サイズへの変換を検証します。
+
+### 同じファイルを作り直す
+
+    rebuild.cmd 新しいフォルダー
+
+このリポジトリのコミット済みの内容と、deps.txt に書いた AviHook と NestedSceneBoost のコミットだけを新しいフォルダーに集めてビルドし、最後に SHA-256 を表示します。同じコミットと同じバージョンのコンパイラーなら、フォルダーの場所と日時が違っても PreviewDirect.aux2 は 1 バイトも変わりません。配布や導入にはこの方法で作ったファイルを使います。
+
+- AviHook か NestedSceneBoost を変更したら、先にそちらをコミットし、deps.txt のコミットを書き換えます。
+- 対応バージョンの検索の試験には、Git で管理していない AviHook/versions を使います。ない場合はその試験だけを省きます。
 
 ## 0.2.0 と 0.3.0 の比較
 

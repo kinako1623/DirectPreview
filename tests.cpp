@@ -694,10 +694,12 @@ void testModels(ID3D11Device* dev){
 // accepted in the older ones, whose preview code differs.
 void testBuilds(){
     namespace fs=std::filesystem;
-    const fs::path versions=fs::path(__FILE__).parent_path()/".."/".."/"AviHook"/"versions";
+    wchar_t given[1024]{};
+    const auto n=GetEnvironmentVariableW(L"AVIHOOK_VERSIONS",given,1024);
+    const fs::path versions=n && n<1024?given:L"../../AviHook/versions";
     std::error_code e;
     int supported=0,refused=0;
-    for(auto& folder:fs::directory_iterator(fs::exists(versions,e)?versions:fs::path("../../AviHook/versions"),e)){
+    for(auto& folder:fs::directory_iterator(versions,e)){
         const auto image=nsb::Image::fromFile((folder.path()/"aviutl2.exe").c_str());
         if(!image)continue;
         const auto version=folder.path().filename().string();
