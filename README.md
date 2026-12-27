@@ -94,10 +94,11 @@ Visual Studio の C++ ツールと Windows SDK を用意し、build.cmd を実�
 
 | フォルダー | 内容 |
 | --- | --- |
-| src | プラグインの本体と設定ウィンドウ |
+| src | 設定ウィンドウと、描画や解析の部品 |
+| src/hooks | 本体の関数と置き換える処理。図形、文字、動画、画像の複製などの機能ごとに分けています。 |
 | src/shaders | HLSL |
 | src/avihook | 本体の関数を探して書き換える処理。AviHook から取り込みました。 |
-| src/nested | シーンの入れ子の処理。NestedSceneBoost から取り込みました。 |
+| src/scene | シーンの入れ子の処理。NestedSceneBoost から取り込みました。 |
 | tests | build.cmd が実行するテスト |
 | tools | ビルド環境の読み込みと、AviUtl2 の新しいバージョンに対応するための道具 |
 | third_party | AviUtl2 Plugin SDK と MinHook |

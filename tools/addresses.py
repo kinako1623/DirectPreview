@@ -18,7 +18,7 @@ import pefile
 from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_REG_RIP
 
 ROOT = Path(__file__).resolve().parent.parent
-SOURCES = [p for p in (ROOT / "src/plugin.cpp", ROOT / "dev/meter.cpp") if p.exists()]  # dev is not in the repository
+SOURCES = [*sorted(ROOT.glob("src/hooks/*.h")), *ROOT.glob("dev/meter.cpp")]  # dev is not in the repository
 REFERENCE = "2.1.22"
 REWRITTEN = {0x1e7090}  # not the same in every supported build, so only the operand that calls it leads there
 
