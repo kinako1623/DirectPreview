@@ -43,7 +43,7 @@
 
 ### 導入
 
-1. [Releases](https://github.com/kinako1623/PreviewDirect/releases) から `PreviewDirect-*.zip` をダウンロードして展開します。
+1. [Releases](https://github.com/kinako1623/PreviewDirect/releases) から `PreviewDirect.aux2` をダウンロードします。
 2. `PreviewDirect.aux2` を AviUtl2 のプレビュー画面にドラッグ＆ドロップします。
 3. NestedSceneBoost.aux2 を導入済みの場合は、AviUtl2 を終了して Plugin フォルダの外へ移動します。
 
