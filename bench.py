@@ -16,6 +16,7 @@ import timing
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 TRIAL = os.environ.get("PREVIEW_TRIAL") or os.path.join(ROOT, "PreviewTrial")
+PROJECTS = os.path.join(ROOT, "projects")
 EXE = os.path.join(TRIAL, "aviutl2.exe")
 CSV = os.path.join(TRIAL, "bench.csv")
 FLAG = os.path.join(TRIAL, "PreviewBench.flag")
@@ -374,7 +375,9 @@ def run(project, plays, standard=True, plugin=BUILD, timeout=120, settle=3, mete
     """Launch the trial AviUtl2 with project, play each entry of plays, close it."""
     if running():
         raise RuntimeError("the PreviewTrial aviutl2.exe is already running; close it first")
-    project = project if os.path.isabs(project) else os.path.join(TRIAL, project)
+    if not os.path.isabs(project):
+        ours = os.path.join(PROJECTS, project)
+        project = ours if os.path.exists(ours) else os.path.join(TRIAL, project)
     if not os.path.exists(project):
         raise FileNotFoundError(project)
     if meter:  # measure the host alone: the counting-only plugin takes the trusted file name
@@ -422,7 +425,7 @@ TOOL = {
         "type": "object",
         "required": ["project", "plays"],
         "properties": {
-            "project": {"type": "string", "description": "Project file name in PreviewTrial, e.g. Orbit-6K60.aup2"},
+            "project": {"type": "string", "description": "Project file name in projects or PreviewTrial, e.g. Orbit-6K60.aup2"},
             "standard": {"type": "boolean", "default": True, "description": "Switch AviStudio to the standard screen after launch"},
             "plugin": {"type": "string", "description": "aux2 to install; default build/PreviewDirect.aux2, empty to keep the installed one"},
             "timeout": {"type": "number", "default": 120},
