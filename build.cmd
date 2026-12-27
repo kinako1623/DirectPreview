@@ -24,7 +24,6 @@ cl ..\tests.cpp d3d11.lib d2d1.lib dwrite.lib user32.lib avihook.lib /Fe:tests.e
 .\tests.exe || exit /b 1
 rc /nologo /fo settings.res ..\settings.rc || exit /b 1
 cl /LD ..\plugin.cpp ..\nested\scene_hooks.cpp ..\nested\gpu_image.cpp ..\nested\hook.cpp ..\nested\log.cpp ..\avihook\image\finder.cpp ..\avihook\image\rtti.cpp settings.res avihook.lib user32.lib d3d11.lib /link /Brepro /OUT:PreviewDirect.aux2 || exit /b 1
-cl /LD ..\meter.cpp avihook.lib user32.lib /link /Brepro /OUT:PreviewMeter.aux2 || exit /b 1
 copy /y ..\third_party\minhook\LICENSE.txt MinHook-LICENSE.txt >nul || exit /b 1
 copy /y ..\sdk\license.txt AviUtl2-SDK-LICENSE.txt >nul || exit /b 1
 copy /y ..\LICENSE PreviewDirect-LICENSE.txt >nul || exit /b 1

@@ -1,4 +1,5 @@
 build/
+/dev/
 /trial-*/
 /backup/
 /check/
@@ -8,5 +9,3 @@ __pycache__/
 *.obj
 *.csv
 *.out.json
-/ref/*.h
-!/ref/figures.h

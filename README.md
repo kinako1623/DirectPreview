@@ -116,11 +116,10 @@ Visual Studio の C++ ツールと Windows SDK を用意し、build.cmd を実�
 | nested | シーンの入れ子の処理。NestedSceneBoost から取り込みました。 |
 | third_party/minhook | MinHook |
 | sdk | AviUtl2 Plugin SDK |
-| projects | 計測と動作確認に使うプロジェクトファイル。bench.py で再生します。 |
 
 配布用のファイルは `rebuild.cmd 新しいフォルダー` で作ります。コミット済みの内容だけを使うので、同じコンパイラーなら同じファイルになります。
 
-計測の方法、過去の変更、確認した内容は CHANGELOG.md にあります。
+過去の変更、測定値、確認した内容は CHANGELOG.md にあります。
 
 ## ライセンス
 

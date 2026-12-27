@@ -2,7 +2,7 @@
 
 導入と設定の方法は README.md にあります。ここには、バージョンごとの変更、測定値、確認した内容を残します。古い項目の設定名や手順は、当時のものです。
 
-文中に出てくる CSV、micro で始まるテキスト、CPU.md、benchmark.md は、最新のソースには含めていません。[タグ v0.17.0-beta](https://github.com/kinako1623/PreviewDirect/tree/v0.17.0-beta) にあります。
+文中に出てくる CSV などの計測結果、bench.py などの計測と検査の道具、試験用のプロジェクトは、最新のソースには含めていません。[タグ v0.17.0-beta](https://github.com/kinako1623/PreviewDirect/tree/v0.17.0-beta) にあります。
 
 ## 0.17.0 の設定ウィンドウ
 
