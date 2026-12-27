@@ -1,7 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-if not defined VSCMD_VER call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
+call "%~dp0vcvars.cmd" >nul || exit /b 1
 fxc /nologo /T cs_5_0 /E paint /O3 /Fh build\paint.h /Vn paintCode figures.hlsl || exit /b 1
 fxc /nologo /T cs_5_0 /E paintBands /O3 /Fh build\paintBands.h /Vn bandCode figures.hlsl || exit /b 1
 fxc /nologo /T cs_5_0 /E paintClip /O3 /Fh build\paintClip.h /Vn clipCode figures.hlsl || exit /b 1
