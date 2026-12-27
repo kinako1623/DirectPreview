@@ -662,7 +662,7 @@ void loadStill(BYTE* cache,void* out,const std::wstring* path,double d){
 }
 // The host prepares the vertices of a model file again for every draw. See models.h.
 preview::Models models;
-std::atomic<bool> keepModels{true};
+std::atomic<bool> keepModels{true},modelsRight{true};
 size_t materialSize=0; // it grew by 8 bytes in 2.1.22
 thread_local std::weak_ptr<void> loadedModel;
 struct ModelDraw { std::shared_ptr<preview::Model> model; size_t at=0; };
@@ -698,7 +698,7 @@ void output(BYTE* context,void* target,void* picture){
     auto whole=draw->model->list(draw->at,shape.get(),picture!=nullptr,
         hostContext,right);
     draw->at+=materialSize;
-    if(!right)keepModels=false;
+    if(!right)keepModels=modelsRight=false;
     if(!whole)return outputOriginal(context,target,picture);
     whole.swap(shape);
     outputOriginal(context,target,picture);
@@ -1014,6 +1014,7 @@ constexpr double pollWindow=0.016,shortWindow=0.001;
 using UpdateVideo=void(*)(BYTE*);
 UpdateVideo updateOriginal{};
 HANDLE waitTimer{};
+std::atomic<bool> yieldWait{true};
 bool setPollWindow(double from,double to){
     auto value=const_cast<uint8_t*>(host::at<0x4c6f98>());
     DWORD old{};
@@ -1021,6 +1022,12 @@ bool setPollWindow(double from,double to){
     memcpy(value,&to,sizeof to);
     VirtualProtect(value,sizeof to,old,&old);
     return true;
+}
+void setWait(bool on){
+    yieldWait=on;
+    if(!updateOriginal)return;
+    if(on)setPollWindow(pollWindow,shortWindow);
+    else setPollWindow(shortWindow,pollWindow);
 }
 // Seconds until the next queued picture is due, or a negative value without one.
 double untilNext(BYTE* player){
@@ -1055,7 +1062,7 @@ void updateVideo(BYTE* player){
         }
         updateOriginal(player);
         if(preview::timeline.on)preview::timeline.add("update_end",int(field<uint64_t>(player,0x4e0)));
-        const double left=waits<4?untilNext(player):-1;
+        const double left=yieldWait && waits<4?untilNext(player):-1;
         if(!(left>shortWindow/2))return;
         LARGE_INTEGER due;
         due.QuadPart=-int64_t((left-shortWindow/2)*1e7);
@@ -1356,10 +1363,7 @@ void loadBench(){
         else if(key=="commands")bench.commands=on;
         else if(key=="counts")bench.counts=on;
         else if(key=="trace")bench.trace=on;
-        else if(key=="wait" && updateOriginal){
-            if(on)setPollWindow(pollWindow,shortWindow);
-            else setPollWindow(shortWindow,pollWindow);
-        }
+        else if(key=="wait")setWait(on);
         else if(key=="figures")gpuFigures=on;
         else if(key=="texts")gpuTexts=on;
         else if(key=="patterns")sharedPatterns=on;
@@ -1385,7 +1389,7 @@ void loadBench(){
 #endif
     }
 }
-bool viewsReady=false;
+bool viewsReady=false,scriptsReady=false;
 void onState(void*) {
     bool playing=editor->get_edit_state()==EDIT_HANDLE::EDIT_STATE_PLAY;
     EDIT_INFO info{};
@@ -1556,13 +1560,75 @@ bool install() try {
         hook(0x28ba70,updateVideo,updateOriginal);
     g->enable();
     hooks=g.release();
-    if(updateOriginal)setPollWindow(pollWindow,shortWindow);
     // The host loads these later from the same place.
-    scriptsJit::install(LoadLibraryW((folder/L"luaJIT.dll").c_str()));
-    scriptsLua::install(LoadLibraryW((folder/L"lua.dll").c_str()));
+    scriptsReady=scriptsJit::install(LoadLibraryW((folder/L"luaJIT.dll").c_str()));
+    scriptsReady|=scriptsLua::install(LoadLibraryW((folder/L"lua.dll").c_str()));
     return true;
 } catch(...){return false;}
 fs::path settings;
+// Everything the settings window can switch, in its order.
+struct Option {
+    int id;
+    const wchar_t* key;
+    bool initial;
+    std::array<std::atomic<bool>*,2> flags;
+    bool(*found)(); // the host has the code as we know it and nobody else changed it
+    int parent;     // works only together with this one
+    const wchar_t* hint;
+    bool chosen=initial;
+};
+Option options[]{
+    {IDC_DIRECT,L"Direct3D",true,{&direct},[]{return true;},0,
+        L"描いた映像を CPU に読み戻さず、GPU から直接表示します。外すと AviUtl2 の標準の表示に戻り、下の 4 つも働きません。"},
+    {IDC_FIGURES,L"Figures",false,{&gpuFigures},[]{return drawOriginal!=nullptr;},IDC_DIRECT,
+        L"円や多角形などを Direct2D の代わりに計算シェーダーで描きます。輪郭の滑らかさが標準の描画と少し変わります。編集画面と書き出しは標準の描画のままです。"},
+    {IDC_STROKES,L"Strokes",true,{&gpuStrokes},[]{return drawOriginal!=nullptr;},IDC_FIGURES,
+        L"ライン幅を指定した図形も計算シェーダーで描きます。輪郭の滑らかさが標準の描画と少し変わります。"},
+    {IDC_TEXTS,L"Texts",false,{&gpuTexts},[]{return textOriginal!=nullptr;},IDC_DIRECT,
+        L"文字を Direct2D の代わりに GPU のシェーダーで描きます。輪郭の滑らかさが標準の描画と少し変わります。編集画面と書き出しは標準の描画のままです。"},
+    {IDC_PACE,L"Pace",true,{&pace},[]{return true;},IDC_DIRECT,
+        L"GPU の処理が追いつかない作品で、描画が何フレームも先に進んで表示が止まるのを防ぎます。"},
+    {IDC_AHEAD,L"ReadAhead",true,{&readAhead},[]{return preloadOriginal!=nullptr;},0,
+        L"動画の読み込みを待つ時間を減らします。同時に映る動画の 3 フレーム分が ImageCacheSize を超える場合は先読みしません。"},
+    {IDC_BLOCKS,L"ReuseMemory",true,{&reuseBlocks},[]{return allocOriginal!=nullptr;},0,
+        L"1 MiB 以上のメモリーを Windows に返さず、次の確保に使います。再生中のメモリー使用量が最大 128 MiB 増えます。"},
+    {IDC_VIEWS,L"ReuseViews",true,{&keepViews},[]{return viewsReady;},0,
+        L"テクスチャを描画に使うためのビューを、毎回作り直さずに残します。再生を止めると解放します。"},
+    {IDC_YIELD,L"YieldWait",true,{&yieldWait},[]{return updateOriginal!=nullptr;},0,
+        L"次の映像の表示時刻を待つ間、描画スレッドが完成した映像を渡せるようにします。CPU の使用量も減ります。"},
+    {IDC_VERTICES,L"Vertices",true,{&freshVertices},[]{return positionsOriginal!=nullptr;},0,
+        L"四角形を描くたびに GPU の完了を待つのをやめます。オブジェクトや分割の数が多い作品で差が出ます。"},
+    {IDC_ROOM,L"TextureCache",true,{&keepRoom},[]{return createOriginal!=nullptr;},0,
+        L"上限が足りずにテクスチャを作り直しているときだけ、再生中と書き出し中に上限を広げます。Windows が割り当てる VRAM の半分まで使います。"},
+    {IDC_SCRIPTS,L"Scripts",true,{&scriptsJit::on,&scriptsLua::on},[]{return scriptsReady;},0,
+        L"設定値だけが違うスクリプトを解析し直さず、解析済みの関数に値を渡して実行します。"},
+    {IDC_SOURCES,L"ShaderSources",true,{&tradeSources},[]{return scriptShaderOriginal!=nullptr;},0,
+        L"obj.pixelshader が同じ画像を読みながら上書きするとき、画像全体の複製を省きます。全画素を書き換えるシェーダーだけが対象です。"},
+    {IDC_PARTS,L"BlendParts",true,{&copyParts},[]{return objectOriginal!=nullptr;},0,
+        L"「通常」以外の合成モードで、画面全体ではなくオブジェクトが載る範囲だけを複製します。"},
+    {IDC_SHARES,L"SharePictures",true,{&shareStills},[]{return cloneOriginal!=nullptr;},0,
+        L"画像ファイルを毎フレーム複製せず、効果やスクリプトが書き込む直前に複製します。"},
+    {IDC_LEND,L"ShareParts",true,{&lendCopies},[]{return makeOriginal!=nullptr;},IDC_SHARES,
+        L"個別オブジェクトへの分割で、同じ画像を個数分だけ複製するのをやめます。スクリプトの仮想バッファへの合成でも複製を減らします。"},
+    {IDC_READS,L"MovieReads",true,{&tradeReads},[]{return convertOriginal!=nullptr;},0,
+        L"入力プラグインが書いた画像を、複製せずに受け取ります。対象は YUY2 と 64 ビットの形式です。"},
+    {IDC_STILLS,L"CountStills",true,{&countOnce},[]{return stillOriginal!=nullptr;},0,
+        L"同じ画像を何か所で使っても 1 枚と数え、VramCacheSize の上限に達して GPU へ送り直すのを防ぎます。"},
+    {IDC_MODELS,L"Models",true,{&keepModels},[]{return outputOriginal && modelsRight;},0,
+        L"モデルファイルの頂点を毎フレーム作り直しません。三角形 10 万個のモデルで最大約 31 MiB のメモリーを使います。"},
+    {IDC_TAGS,L"Tags",true,{&ownTags,&sharedPatterns},[]{return regexOriginal || searchOriginal;},0,
+        L"<s60> などの制御文字を探す正規表現を、テキストごとに毎フレーム組み立てるのをやめます。"},
+};
+Option* option(int id){
+    const auto found=std::find_if(std::begin(options),std::end(options),[&](auto& o){return o.id==id;});
+    return found==std::end(options)?nullptr:found;
+}
+bool usable(const Option& o){return hooks && o.found();}
+bool active(const Option& o){return o.chosen && usable(o) && (!o.parent || active(*option(o.parent)));}
+void applyOptions(){
+    for(const auto& o:options)for(auto flag:o.flags)if(flag)*flag=active(o);
+    setWait(yieldWait);
+}
 void loadSettings(){
     wchar_t file[32768]{};
     HMODULE self{};
@@ -1571,21 +1637,11 @@ void loadSettings(){
     const auto n=GetModuleFileNameW(self,file,32768);
     if(!n || n>=32768)return;
     settings=fs::path(file).replace_extension(L".ini");
-    auto read=[](const wchar_t* name,bool value){
-        return GetPrivateProfileIntW(L"PreviewDirect",name,value,settings.c_str())!=0;
-    };
-    direct=read(L"Direct3D",true);
-    gpuFigures=read(L"Figures",false);
-    gpuTexts=read(L"Texts",false);
+    for(auto& o:options)o.chosen=GetPrivateProfileIntW(L"PreviewDirect",o.key,o.initial,settings.c_str())!=0;
 }
 bool saveSettings(){
     bool saved=!settings.empty();
-    auto write=[&](const wchar_t* name,bool value){
-        saved=saved && WritePrivateProfileStringW(L"PreviewDirect",name,value?L"1":L"0",settings.c_str());
-    };
-    write(L"Direct3D",direct);
-    write(L"Figures",gpuFigures);
-    write(L"Texts",gpuTexts);
+    for(const auto& o:options)saved=saved && WritePrivateProfileStringW(L"PreviewDirect",o.key,o.chosen?L"1":L"0",settings.c_str());
     return saved;
 }
 // Why the built-in NestedSceneBoost is not running. Empty while it is.
@@ -1600,10 +1656,8 @@ void startNested(){
     if(!step.empty())nestedOff=L"この AviUtl2 では使えません。検査に失敗した項目: "+step;
 }
 void enableChecks(HWND w){
-    const bool on=hooks && IsDlgButtonChecked(w,IDC_DIRECT);
-    EnableWindow(GetDlgItem(w,IDC_DIRECT),hooks!=nullptr);
-    EnableWindow(GetDlgItem(w,IDC_FIGURES),on && drawOriginal);
-    EnableWindow(GetDlgItem(w,IDC_TEXTS),on && textOriginal);
+    for(const auto& o:options) // a parent comes before what depends on it
+        EnableWindow(GetDlgItem(w,o.id),usable(o) && (!o.parent || (IsDlgButtonChecked(w,o.parent) && IsWindowEnabled(GetDlgItem(w,o.parent)))));
     EnableWindow(GetDlgItem(w,IDC_NESTED),nestedOff.empty());
     EnableWindow(GetDlgItem(w,IDC_LIMIT_MB),nestedOff.empty() && IsDlgButtonChecked(w,IDC_NESTED));
 }
@@ -1616,8 +1670,16 @@ void showResult(HWND w){
         c.fps(),c.storedW,c.storedH,c.presented,c.displayed,c.missed,c.requests-c.sent+c.mapped,
         c.shaderDraws,c.draws,c.culled,c.clipped,c.texts,c.mixedTexts);
     SetDlgItemTextW(w,IDC_RESULT,text);
-    if(!hooks)SetDlgItemTextW(w,IDC_GPU_NOTE,L"この AviUtl2 のバージョンでは使えません。");
     if(!nestedOff.empty())SetDlgItemTextW(w,IDC_NESTED_NOTE,nestedOff.c_str());
+}
+void describe(HWND w,int id){
+    const auto o=option(id);
+    if(!o || GetWindowLongPtrW(w,DWLP_USER)==id)return; // the mouse moves a lot
+    SetWindowLongPtrW(w,DWLP_USER,id);
+    std::wstring text=o->hint;
+    if(!usable(*o))text=(hooks?L"使えません。本体の処理がこのプラグインの知るものと違うか、別のプラグインが変更しています。\n"
+                              :L"この AviUtl2 のバージョンでは使えません。\n")+text;
+    SetDlgItemTextW(w,IDC_HINT,text.c_str());
 }
 // False if the VRAM limit is not a number the user could mean.
 bool applyChecks(HWND w){
@@ -1630,32 +1692,45 @@ bool applyChecks(HWND w){
     }
     {
         std::scoped_lock lock(gate,figureGate);
-        direct=IsDlgButtonChecked(w,IDC_DIRECT)!=0;
-        gpuFigures=IsDlgButtonChecked(w,IDC_FIGURES)!=0;
-        gpuTexts=IsDlgButtonChecked(w,IDC_TEXTS)!=0;
+        for(auto& o:options)o.chosen=IsDlgButtonChecked(w,o.id)!=0;
+        applyOptions();
     }
     bool saved=saveSettings();
     if(nestedOff.empty())saved=nsb::saveCacheLimit(limit) && saved;
-    if(!saved)MessageBoxW(w,L"設定を保存できませんでした。プラグインのフォルダーに書き込めるか確認してください。\nGPU 描画の変更は今回の起動中だけ有効です。",
+    if(!saved)MessageBoxW(w,L"設定を保存できませんでした。プラグインのフォルダーに書き込めるか確認してください。\n変更は今回の起動中だけ有効です。",
                           L"PreviewDirect",MB_OK|MB_ICONWARNING);
     return true;
 }
 INT_PTR CALLBACK settingsDialog(HWND w,UINT message,WPARAM wp,LPARAM){
     if(message==WM_INITDIALOG){
-        CheckDlgButton(w,IDC_DIRECT,direct);
-        CheckDlgButton(w,IDC_FIGURES,gpuFigures);
-        CheckDlgButton(w,IDC_TEXTS,gpuTexts);
+        for(const auto& o:options)CheckDlgButton(w,o.id,o.chosen);
         const auto limit=nsb::cacheLimitBytes(nsb::cacheIniPath(),false);
         CheckDlgButton(w,IDC_NESTED,!limit || *limit);
         SendDlgItemMessageW(w,IDC_LIMIT_MB,EM_SETLIMITTEXT,7,0);
         if(limit && *limit)SetDlgItemInt(w,IDC_LIMIT_MB,UINT(*limit>>20),FALSE);
         enableChecks(w);
         showResult(w);
+        SetDlgItemTextW(w,IDC_HINT,hooks?L"項目にマウスを重ねると説明を表示します。描画がおかしいときは「追加の高速化」を外し、戻しながら原因の項目を探してください。"
+                                        :L"この AviUtl2 のバージョンでは使えません。シーンの入れ子だけが働く場合があります。");
         return TRUE;
+    }
+    if(message==WM_SETCURSOR){ // a disabled control is found this way too
+        POINT p{};
+        GetCursorPos(&p);ScreenToClient(w,&p);
+        if(const auto child=RealChildWindowFromPoint(w,p))describe(w,GetDlgCtrlID(child));
+        return FALSE;
     }
     if(message!=WM_COMMAND)return FALSE;
     const int id=LOWORD(wp);
-    if(id==IDC_DIRECT || id==IDC_NESTED)enableChecks(w);
+    if(HIWORD(wp)==BN_SETFOCUS)describe(w,id);
+    else if(id==IDC_NESTED || option(id))enableChecks(w);
+    else if(id==IDC_ALL_ON || id==IDC_ALL_OFF || id==IDC_DEFAULTS){
+        for(const auto& o:options)
+            if(id==IDC_DEFAULTS)CheckDlgButton(w,o.id,o.initial);
+            else if(o.id>=IDC_AHEAD)CheckDlgButton(w,o.id,id==IDC_ALL_ON);
+        if(id==IDC_DEFAULTS){CheckDlgButton(w,IDC_NESTED,TRUE);SetDlgItemTextW(w,IDC_LIMIT_MB,L"");}
+        enableChecks(w);
+    }
     else if(id==IDOK && !applyChecks(w)){
         MessageBoxW(w,L"VRAM の上限には 1 以上の整数を入力してください。空欄にすると自動で決めます。",L"PreviewDirect",MB_OK|MB_ICONWARNING);
         SetFocus(GetDlgItem(w,IDC_LIMIT_MB));
@@ -1671,7 +1746,7 @@ void openSettings(HWND w,HINSTANCE module){
 }
 EXTERN_C __declspec(dllexport) DWORD RequiredVersion(){return 2012100;}
 EXTERN_C __declspec(dllexport) COMMON_PLUGIN_TABLE* GetCommonPluginTable(){
-    static COMMON_PLUGIN_TABLE info{L"PreviewDirect",L"PreviewDirect 0.16.0 プレビュー再生と入れ子シーンの高速化"};
+    static COMMON_PLUGIN_TABLE info{L"PreviewDirect",L"PreviewDirect 0.17.0 プレビュー再生と入れ子シーンの高速化"};
     return &info;
 }
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* handle){nsb::logger=handle;}
@@ -1679,7 +1754,9 @@ EXTERN_C __declspec(dllexport) void RegisterPlugin(HOST_APP_TABLE* host){
     editor=host->create_edit_handle();
     loadSettings();
     startNested(); // before the hooks below: it reads the host as built
-    if(editor && install())host->register_event_listener(EVENT_TYPE::CHANGE_EDIT_STATE,nullptr,onState);
+    const bool installed=editor && install();
+    applyOptions();
+    if(installed)host->register_event_listener(EVENT_TYPE::CHANGE_EDIT_STATE,nullptr,onState);
     host->register_config_menu(L"PreviewDirect",openSettings);
 }
 EXTERN_C __declspec(dllexport) void UninitializePlugin(){

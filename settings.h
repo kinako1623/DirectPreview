@@ -1,10 +1,31 @@
 #pragma once
 #define IDD_SETTINGS 101
+// The checkboxes, in the order of the table in plugin.cpp.
 #define IDC_DIRECT 1001
 #define IDC_FIGURES 1002
-#define IDC_TEXTS 1003
-#define IDC_GPU_NOTE 1004
-#define IDC_NESTED 1005
-#define IDC_LIMIT_MB 1006
-#define IDC_NESTED_NOTE 1007
-#define IDC_RESULT 1008
+#define IDC_STROKES 1003
+#define IDC_TEXTS 1004
+#define IDC_PACE 1005
+#define IDC_AHEAD 1006
+#define IDC_BLOCKS 1007
+#define IDC_VIEWS 1008
+#define IDC_YIELD 1009
+#define IDC_VERTICES 1010
+#define IDC_ROOM 1011
+#define IDC_SCRIPTS 1012
+#define IDC_SOURCES 1013
+#define IDC_PARTS 1014
+#define IDC_SHARES 1015
+#define IDC_LEND 1016
+#define IDC_READS 1017
+#define IDC_STILLS 1018
+#define IDC_MODELS 1019
+#define IDC_TAGS 1020
+#define IDC_NESTED 1101
+#define IDC_LIMIT_MB 1102
+#define IDC_NESTED_NOTE 1103
+#define IDC_RESULT 1104
+#define IDC_HINT 1105
+#define IDC_ALL_ON 1106
+#define IDC_ALL_OFF 1107
+#define IDC_DEFAULTS 1108
