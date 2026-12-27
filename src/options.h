@@ -15,7 +15,7 @@ struct Option {
     bool chosen=initial;
 };
 Option options[]{
-    {IDC_DIRECT,L"Direct3D",true,{&direct},[]{return true;},0,
+    {IDC_DIRECT,L"Direct3D",true,{&direct},[]{return readOriginal && displayOriginal;},0,
         L"描いた映像を CPU に読み戻さず、GPU から直接表示します。外すと AviUtl2 の標準の表示に戻り、下の 4 つも働きません。"},
     {IDC_FIGURES,L"Figures",false,{&gpuFigures},[]{return drawOriginal!=nullptr;},IDC_DIRECT,
         L"円や多角形などを Direct2D の代わりに計算シェーダーで描きます。輪郭の滑らかさが標準の描画と少し変わります。編集画面と書き出しは標準の描画のままです。"},
@@ -43,7 +43,7 @@ Option options[]{
         L"obj.pixelshader が同じ画像を読みながら上書きするとき、画像全体の複製を省きます。全画素を書き換えるシェーダーだけが対象です。"},
     {IDC_PARTS,L"BlendParts",true,{&copyParts},[]{return objectOriginal!=nullptr;},0,
         L"「通常」以外の合成モードで、画面全体ではなくオブジェクトが載る範囲だけを複製します。"},
-    {IDC_SHARES,L"SharePictures",true,{&shareStills},[]{return cloneOriginal!=nullptr;},0,
+    {IDC_SHARES,L"SharePictures",true,{&shareStills},[]{return cloneOriginal && sameSize;},0,
         L"画像ファイルを毎フレーム複製せず、効果やスクリプトが書き込む直前に複製します。"},
     {IDC_LEND,L"ShareParts",true,{&lendCopies},[]{return makeOriginal!=nullptr;},IDC_SHARES,
         L"個別オブジェクトへの分割で、同じ画像を個数分だけ複製するのをやめます。スクリプトの仮想バッファへの合成でも複製を減らします。"},
@@ -55,17 +55,22 @@ Option options[]{
         L"モデルファイルの頂点を毎フレーム作り直しません。三角形 10 万個のモデルで最大約 31 MiB のメモリーを使います。"},
     {IDC_TAGS,L"Tags",true,{&ownTags,&sharedPatterns},[]{return regexOriginal || searchOriginal;},0,
         L"<s60> などの制御文字を探す正規表現を、テキストごとに毎フレーム組み立てるのをやめます。"},
+    {IDC_TOLERANT,L"Tolerant",true,{},[]{return true;},0,
+        L"AviUtl2 の更新で処理が変わっても、命令の並びが近い関数を探して使います。正常に終了しなかったときは自動で外れます。変更は次に起動したときから反映します。"},
 };
 Option* option(int id){
     const auto found=std::find_if(std::begin(options),std::end(options),[&](auto& o){return o.id==id;});
     return found==std::end(options)?nullptr:found;
 }
-bool usable(const Option& o){return hooks && o.found();}
+bool usable(const Option& o){return o.id==IDC_TOLERANT || (hooks && o.found());}
 bool active(const Option& o){return o.chosen && usable(o) && (!o.parent || active(*option(o.parent)));}
 void applyOptions(){
     for(const auto& o:options)for(auto flag:o.flags)if(flag)*flag=active(o);
     setWait(yieldWait);
 }
+// Guessed functions may not do what we think. Leave a mark while they are in use, and stop guessing if the last run
+// left it behind.
+constexpr wchar_t guessing[]=L"Guessing";
 void loadSettings(){
     wchar_t file[32768]{};
     HMODULE self{};
@@ -75,6 +80,17 @@ void loadSettings(){
     if(!n || n>=32768)return;
     settings=fs::path(file).replace_extension(L".ini");
     for(auto& o:options)o.chosen=GetPrivateProfileIntW(L"PreviewDirect",o.key,o.initial,settings.c_str())!=0;
+    auto& chosen=option(IDC_TOLERANT)->chosen;
+    if(GetPrivateProfileIntW(L"PreviewDirect",guessing,0,settings.c_str())){
+        chosen=false;
+        nsb::log(L"PreviewDirect: 寛容モードで動かした前回が正常に終了しなかったため、寛容モードを外しました");
+        WritePrivateProfileStringW(L"PreviewDirect",option(IDC_TOLERANT)->key,L"0",settings.c_str());
+        WritePrivateProfileStringW(L"PreviewDirect",guessing,nullptr,settings.c_str());
+    }
+    mayGuess=chosen;
+}
+void markGuesses(bool running){
+    if(!host::Build::functions(avihook::Match::similar).empty())WritePrivateProfileStringW(L"PreviewDirect",guessing,running?L"1":nullptr,settings.c_str());
 }
 bool saveSettings(){
     bool saved=!settings.empty();

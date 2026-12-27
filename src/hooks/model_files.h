@@ -33,7 +33,7 @@ void output(BYTE* context,void* target,void* picture){
     if(!draw)return outputOriginal(context,target,picture);
     struct Restore { ModelDraw* prev; ~Restore(){modelDraw=prev;} } restore{draw};
     modelDraw=nullptr;
-    auto& shape=*reinterpret_cast<std::shared_ptr<void>*>(context+0x118);
+    auto& shape=*reinterpret_cast<std::shared_ptr<void>*>(context+Context::at<0x118>());
     draw->model->skipEmpty(draw->at);
     bool right=true;
     auto whole=draw->model->list(draw->at,shape.get(),picture!=nullptr,

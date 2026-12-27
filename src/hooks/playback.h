@@ -1,6 +1,8 @@
 #pragma once
 #include "state.h"
 namespace {
+using Shader=host::Layout<See<0x1f0da0,0xb0>>; // of the color pass, in the service
+using Worker=host::Layout<See<0x29a590,0x220>>;
 double tscHz=0;
 uint64_t threadCycles(){
     ULONG64 c{};
@@ -12,7 +14,7 @@ uint64_t threadCycles(){
 void renderTask(VideoTask* task){
     if(!watching || !direct || task->kind!=3 || task->number<0 ||
        task->table!=host::at<0x4beb10>() || !task->callback || *task->callback!=host::at<0x4be298>() ||
-       task->number<*reinterpret_cast<const int*>(task->worker+0x220))
+       task->number<*reinterpret_cast<const int*>(task->worker+Worker::at<0x220>()))
         return renderOriginal(task);
     const auto start=Clock::now();
     const auto c0=threadCycles();
@@ -24,53 +26,47 @@ void renderTask(VideoTask* task){
     stats.taskCycles+=cycles;
     stats.taskMs+=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
 }
-struct RgbaView {
-    UINT w{},h{},pitch{},format{};
-    void* pixels{};
-};
-static_assert(offsetof(RgbaView,pixels)==16 && sizeof(RgbaView)==24);
-RgbaView& rgbaView(void* image){
-    return *reinterpret_cast<RgbaView*>(static_cast<unsigned char*>(image)+0x28);
-}
+using Shown=host::Layout<See<0x830e0,0x28>>;
+Picture& shownPicture(void* image){return *reinterpret_cast<Picture*>(static_cast<BYTE*>(image)+Shown::at<0x28>());}
 bool matchesPicture(void* image,UINT w,UINT h){
-    const auto& p=rgbaView(image);
-    return p.w==w && p.h==h && p.pitch>=w*4 &&
-        p.format==DXGI_FORMAT_R8G8B8A8_UNORM && p.pixels;
+    const auto& p=shownPicture(image);
+    return p.w()==w && p.h()==h && p.stride()>=w*4 && p.format()==DXGI_FORMAT_R8G8B8A8_UNORM && p.data();
 }
 struct MappedPicture {
-    RgbaView* view{};
-    RgbaView saved{};
+    Picture* view{};
+    UINT stride{};
     preview::ComPtr<ID3D11DeviceContext> context;
     preview::ComPtr<ID3D11Texture2D> staging;
     bool open(void* image,preview::Frame& f){
-        auto& p=rgbaView(image);
-        if(p.pixels || p.w || p.h || p.format!=DXGI_FORMAT_R8G8B8A8_UNORM)return false;
+        auto& p=shownPicture(image);
+        if(p.data() || p.w() || p.h() || p.format()!=DXGI_FORMAT_R8G8B8A8_UNORM)return false;
         D3D11_MAPPED_SUBRESOURCE m{};
         if(!queue.mapOriginal(f,m))return false;
         context=queue.screen;staging=queue.staging;
         // Borrow only the pixel view during the synchronous bitmap upload. Keep the host's mutex.
-        view=&p;saved=p;
-        p={f.w,f.h,m.RowPitch,DXGI_FORMAT_R8G8B8A8_UNORM,m.pData};
+        view=&p;stride=p.stride();
+        p.w()=f.w;p.h()=f.h;p.stride()=m.RowPitch;p.data()=m.pData;
         f.key=nullptr;
         return true;
     }
     ~MappedPicture(){
         if(view){
-            *view=saved;
+            view->w()=view->h()=0;view->stride()=stride;view->data()=nullptr;
             context->Unmap(staging.Get(),0);
         }
     }
 };
 // Mirror the RGBA8 destination used by the checked host build. The shader and
 // viewport setup stay in AviUtl2, only its staging texture and Map are omitted.
-struct alignas(16) ColorTarget {
-    void* service;
-    UINT w{},h{},format=DXGI_FORMAT_R8G8B8A8_UNORM,count=1,quality{},pad{};
-    ID3D11Texture2D* rgba{};
-    unsigned char rest[168]{};
-    ~ColorTarget(){reinterpret_cast<void(*)(void*)>(const_cast<uint8_t*>(host::at<0x1f2880>()))(this);}
+struct alignas(32) ColorTarget {
+    BYTE memory[0x400]{}; // 208 bytes when last seen
+    Target* operator->(){return reinterpret_cast<Target*>(memory);}
+    ColorTarget(void* service){
+        auto& t=*this;
+        t->service()=service;t->format()=DXGI_FORMAT_R8G8B8A8_UNORM;t->samples()=1;
+    }
+    ~ColorTarget(){reinterpret_cast<void(*)(void*)>(const_cast<uint8_t*>(host::at<0x1f2880>()))(memory);}
 };
-static_assert(offsetof(ColorTarget,rgba)==0x20 && offsetof(ColorTarget,rest)==40);
 std::optional<ColorTarget> color;
 // Benchmark only, off by default: GPU time of the color pass and the copy or scale into the queue. With these
 // queries in flight the NVIDIA driver keeps what every draw frees, about 1 KB each, up to a gigabyte.
@@ -117,17 +113,17 @@ struct GpuClock {
     }
 };
 std::optional<GpuClock> gpuClock;
-bool send(void* out,Source* src) {
+bool send(void* out,Target* src) {
     using namespace preview;
-    if(!src->texture)return false;
-    UINT w=src->w,h=src->h;
+    if(!src->texture())return false;
+    UINT w=src->w(),h=src->h();
     ComPtr<ID3D11Device> device;
-    src->texture->GetDevice(&device);
+    src->texture()->GetDevice(&device);
     ComPtr<ID3D11ShaderResourceView> original;
     D3D11_TEXTURE2D_DESC d{};
-    src->texture->GetDesc(&d);
+    src->texture()->GetDesc(&d);
     if(d.SampleDesc.Count!=1 || d.ArraySize!=1 || d.Width!=w || d.Height!=h ||
-       FAILED(device->CreateShaderResourceView(src->texture,nullptr,&original)))return false;
+       FAILED(device->CreateShaderResourceView(src->texture(),nullptr,&original)))return false;
     const bool fits=fitted();
     if(!queue.init(device.Get(),w,h,fits?last.box:Rect{}))return false;
     auto frame=queue.claim();
@@ -139,15 +135,14 @@ bool send(void* out,Source* src) {
         gpuClock->begin(device.Get(),queue.encoder.Get());
     }
     // The color pass and queue copy share one immediate context, so the next pass can reuse the target.
-    if(!color || color->service!=src->service || color->w!=w || color->h!=h){
-        auto& buffer=color.emplace();
-        buffer.service=src->service;
-        reinterpret_cast<void(*)(void*,UINT,UINT)>(host::at<0x1f2a70>())(&buffer,w,h);
-        if(!buffer.rgba){color.reset();if(gpuClock)gpuClock->end();*frame={};return false;}
+    if(!color || (*color)->service()!=src->service() || (*color)->w()!=w || (*color)->h()!=h){
+        auto& buffer=color.emplace(src->service());
+        reinterpret_cast<void(*)(void*,UINT,UINT)>(host::at<0x1f2a70>())(buffer.memory,w,h);
+        if(!buffer->texture()){color.reset();if(gpuClock)gpuClock->end();*frame={};return false;}
     }
-    auto shader=*static_cast<unsigned char**>(out)+0xb0;
-    reinterpret_cast<void(*)(void*,void*,ID3D11ShaderResourceView*,int)>(host::at<0x1f21f0>())(shader,&*color,original.Get(),0);
-    const bool pushed=queue.push(frame,out,color->rgba,true);
+    auto shader=*static_cast<unsigned char**>(out)+Shader::at<0xb0>();
+    reinterpret_cast<void(*)(void*,void*,ID3D11ShaderResourceView*,int)>(host::at<0x1f21f0>())(shader,color->memory,original.Get(),0);
+    const bool pushed=queue.push(frame,out,(*color)->texture(),true);
     if(gpuClock)gpuClock->end();
     if(!pushed)return false;
     if(fits){
@@ -163,7 +158,7 @@ bool send(void* out,Source* src) {
 // Stay one frame ahead: waiting for every frame would keep the CPU and the GPU from working at the same time.
 std::atomic<bool> pace{true};
 int frameNumber(const void* image){int n;memcpy(&n,static_cast<const BYTE*>(image)-8,sizeof n);return n;} // for the benchmark
-uintptr_t readFrame(void* out,Source* src) {
+uintptr_t readFrame(void* out,Target* src) {
     if(_ReturnAddress()!=host::at<0x28ba35>() || !src)return readOriginal(out,src);
     auto start=Clock::now();
     const auto c0=threadCycles();
@@ -190,13 +185,13 @@ uintptr_t readFrame(void* out,Source* src) {
     uintptr_t ret=gpu?0:readOriginal(out,src);
     preview::timeline.add("read_end",number,gpu);
 #ifdef PREVIEW_PIXEL_CHECK
-    if(bench.verify && !gpu && matchesPicture(out,src->w,src->h)){
+    if(bench.verify && !gpu && matchesPicture(out,src->w(),src->h())){
         int number{};
         memcpy(&number,static_cast<BYTE*>(out)-8,sizeof number);
-        auto& p=rgbaView(out);
+        auto& p=shownPicture(out);
         if(number>=0 && number<240 && number%20==0){
             std::ofstream frame(csv.parent_path()/("check-"+std::to_string(int(gpuFigures.load()))+"-"+std::to_string(number)+".rgba"),std::ios::binary);
-            for(UINT y=0;y<p.h;y++)frame.write(static_cast<char*>(p.pixels)+size_t(p.pitch)*y,p.w*4);
+            for(UINT y=0;y<p.h();y++)frame.write(static_cast<char*>(p.data())+size_t(p.stride())*y,p.w()*4);
         }
     }
 #endif
@@ -206,12 +201,12 @@ uintptr_t readFrame(void* out,Source* src) {
     stats.readCycles+=cycles;
     if(!stats.requests){
         stats.start=start;
-        preload=!gpu && direct && last.zoom==0 && matchesPicture(out,src->w,src->h);
+        preload=!gpu && direct && last.zoom==0 && matchesPicture(out,src->w(),src->h());
     }
     stats.requests++;
     stats.ms+=cost;
     if(gpu)++stats.sent;
-    else stats.bytes+=uint64_t(src->w)*src->h*4;
+    else stats.bytes+=uint64_t(src->w())*src->h()*4;
     return ret;
 }
 uintptr_t displayFrame(void* target,void* image) {

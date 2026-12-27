@@ -1,6 +1,9 @@
 #pragma once
 #include "copies.h"
 namespace {
+using Store=host::Layout<See<0xd22b0,0xa0>,See<0xd22b0,0xa8>,See<0x200870,0xa8>>;
+using Kept=host::Layout<See<0x200870,0x20,1>,See<0x2006b0,0x20,3>,See<0x200870,0x58>,See<0x2006b0,0x58>>; // in the service: the limit in MiB and the Store
+using Held=host::Layout<See<0x200870,0x8,9>>; // a texture with its description
 std::atomic<bool> keepRoom{true},roomy{false}; // roomy: while the host plays or saves
 using ReleaseTexture=uint64_t(*)(ID3D11Texture2D**,void*,double,double);
 ReleaseTexture releaseOriginal{};
@@ -10,10 +13,10 @@ uint64_t releaseTexture(ID3D11Texture2D** at,void* b,double c,double d){
     if(!preview::views.on && !roomy)return releaseOriginal(at,b,c,d);
     // What the host's store of released textures does not take or drops for it is gone.
     const auto service=*reinterpret_cast<BYTE* const*>(host::at<0x5c2918>());
-    const auto desc=field<D3D11_TEXTURE2D_DESC>(at,8);
-    const auto before=field<uint64_t>(service,0x100);
+    const auto desc=field<D3D11_TEXTURE2D_DESC>(at,Held::at<0x8>());
+    const auto before=field<uint64_t>(service,Kept::at<0x58>()+Store::at<0xa8>());
     const auto result=releaseOriginal(at,b,c,d);
-    const auto gone=int64_t(before+preview::Room::bytes(desc)-field<uint64_t>(service,0x100));
+    const auto gone=int64_t(before+preview::Room::bytes(desc)-field<uint64_t>(service,Kept::at<0x58>()+Store::at<0xa8>()));
     if(gone>0 && preview::views.on)preview::views.released(gone);
     if(roomy)preview::room.released(desc,gone>0,GetTickCount64());
     return result;
@@ -33,30 +36,30 @@ CreateTexture createOriginal{};
 void createTexture(ID3D11Texture2D** at,const D3D11_TEXTURE2D_DESC* wanted,const void* data,double d){
     const auto service=*reinterpret_cast<BYTE* const*>(host::at<0x5c2918>());
     const auto desc=*wanted;
-    const auto before=field<uint64_t>(service,0x100);
+    const auto before=field<uint64_t>(service,Kept::at<0x58>()+Store::at<0xa8>());
     createOriginal(at,wanted,data,d);
-    if(!roomy || field<uint64_t>(service,0x100)<before)return; // one was there
+    if(!roomy || field<uint64_t>(service,Kept::at<0x58>()+Store::at<0xa8>())<before)return; // one was there
     const auto more=preview::room.missed(desc,GetTickCount64());
     if(!more)return;
-    std::atomic_ref limit(*reinterpret_cast<uint64_t*>(service+0xf8));
+    std::atomic_ref limit(*reinterpret_cast<uint64_t*>(service+Kept::at<0x58>()+Store::at<0xa0>()));
     const auto now=limit.load();
     if(now && now+more<=preview::room.most([]{return mostRoom(hostContext());},GetTickCount64()))limit=now+more;
 }
 void usualRoom(){
     const auto service=*reinterpret_cast<BYTE* const*>(host::at<0x5c2918>());
     preview::room.clear();
-    if(createOriginal && service)std::atomic_ref(*reinterpret_cast<uint64_t*>(service+0xf8))=uint64_t(std::max(field<int>(service,0x20),0))<<20;
+    if(createOriginal && service)std::atomic_ref(*reinterpret_cast<uint64_t*>(service+Kept::at<0x58>()+Store::at<0xa0>()))=uint64_t(std::max(field<int>(service,Kept::at<0x20>()),0))<<20;
 }
 void resourceView(FigureBuffer* b,void* x,void* y,void* z){
-    preview::views.get(b->texture,&b->resource,[&](auto){resourceOriginal(b,x,y,z);});
+    preview::views.get(b->texture(),&b->resource(),[&](auto){resourceOriginal(b,x,y,z);});
 }
 void targetView(FigureBuffer* b,void* x,void* y,void* z){
     ownCopy(b);
-    preview::views.get(b->texture,&b->target,[&](auto){targetOriginal(b,x,y,z);});
+    preview::views.get(b->texture(),&b->target(),[&](auto){targetOriginal(b,x,y,z);});
 }
 void accessView(FigureBuffer* b,void* x,void* y,void* z){
     ownCopy(b);
-    preview::views.get(b->texture,&b->access,[&](auto){accessOriginal(b,x,y,z);});
+    preview::views.get(b->texture(),&b->access(),[&](auto){accessOriginal(b,x,y,z);});
 }
 using GetSurface=void*(*)(void*,FigureBuffer*,double);
 GetSurface surfaceOriginal{};

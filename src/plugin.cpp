@@ -2,7 +2,7 @@
 #include "log.h"
 EXTERN_C __declspec(dllexport) DWORD RequiredVersion(){return 2012100;}
 EXTERN_C __declspec(dllexport) COMMON_PLUGIN_TABLE* GetCommonPluginTable(){
-    static COMMON_PLUGIN_TABLE info{L"PreviewDirect",L"PreviewDirect 0.17.0 プレビュー再生と入れ子シーンの高速化"};
+    static COMMON_PLUGIN_TABLE info{L"PreviewDirect",L"PreviewDirect 0.17.1 プレビュー再生と入れ子シーンの高速化"};
     return &info;
 }
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* handle){nsb::logger=handle;}
@@ -11,11 +11,13 @@ EXTERN_C __declspec(dllexport) void RegisterPlugin(HOST_APP_TABLE* host){
     loadSettings();
     startNested(); // before the hooks below: it reads the host as built
     const bool installed=editor && install();
+    markGuesses(true);
     applyOptions();
     if(installed)host->register_event_listener(EVENT_TYPE::CHANGE_EDIT_STATE,nullptr,onState);
     host->register_config_menu(L"PreviewDirect",openSettings);
 }
 EXTERN_C __declspec(dllexport) void UninitializePlugin(){
+    markGuesses(false);
     if(updateOriginal)setPollWindow(shortWindow,pollWindow);
     if(nestedOff.empty())nsb::logFallbacks();
     scriptsJit::remove();scriptsLua::remove();

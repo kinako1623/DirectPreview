@@ -69,7 +69,33 @@ public:
     ~Group(){(void)close();}
 
     template<class Fn>
-    void add(std::string_view signature, Fn replacement, Fn& original) try {
+    void add(std::string_view signature, Fn replacement, Fn& original) {
+        attach([&](const nsb::Image& file) {
+            auto p=parse(signature);
+            auto hits=entries(file,p);
+            if(hits.size()!=1) throw std::runtime_error(hits.empty()?"Missing entry":"Ambiguous entry");
+            return std::pair{hits.front(),std::move(p)};
+        },replacement,original);
+    }
+    // A function whose place is known already, as from Build::rva().
+    template<class Fn>
+    void add(uint32_t rva, Fn replacement, Fn& original) {
+        attach([&](const nsb::Image& file) {
+            const auto table=functions(file);
+            const auto fn=std::lower_bound(table.begin(),table.end(),rva,[](const auto& f,uint32_t at){return f.BeginAddress<at;});
+            if(fn==table.end() || fn->BeginAddress!=rva) throw std::runtime_error("Missing entry");
+            const auto code=entryBytes(file,table,fn-table.begin(),64);
+            if(code.size()<5) throw std::runtime_error("Missing entry");
+            nsb::Pattern p;
+            p.bytes.assign(code.begin(),code.begin()+(std::min)(code.size(),size_t{64}));
+            p.fixed.assign(p.bytes.size(),true);
+            return std::pair{rva,std::move(p)};
+        },replacement,original);
+    }
+
+private:
+    template<class Find,class Fn>
+    void attach(Find find, Fn replacement, Fn& original) try {
         static_assert(std::is_pointer_v<Fn> && std::is_function_v<std::remove_pointer_t<Fn>>);
         if(active || !replacement) throw std::logic_error("Invalid hook state");
         auto module=GetModuleHandleW(nullptr);
@@ -77,10 +103,8 @@ public:
         // Search the unmodified file, so a function that another plugin has hooked is still found.
         if(!host) host=nsb::Image::original(module);
         if(!live || !host) throw std::runtime_error("No main image");
-        auto p=parse(signature);
-        auto hits=entries(*host,p);
-        if(hits.size()!=1) throw std::runtime_error(hits.empty()?"Missing entry":"Ambiguous entry");
-        auto code=live->at(hits.front());
+        const auto [rva,p]=find(*host);
+        auto code=live->at(rva);
         if(!nsb::matchAt(code,0,p) && !chained(code)) throw std::runtime_error("Entry changed by another module");
         join();
         void* target=const_cast<uint8_t*>(code);
@@ -94,6 +118,7 @@ public:
         throw;
     }
 
+public:
     void enable() {
         if(active || items.empty()) throw std::logic_error("No pending group");
         try {

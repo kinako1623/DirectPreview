@@ -23,18 +23,36 @@
 namespace {
 // What the hooks share: the state of a playback, its options and counts, and the structures of the host.
 namespace fs=std::filesystem;
+using host::See;
 using Clock=std::chrono::steady_clock;
-struct Source {
-    void* service;
-    UINT w,h,format,count,quality,pad;
-    ID3D11Texture2D* texture;
+template<class T>T field(const void* p,size_t pos=0){
+    T value;memcpy(&value,static_cast<const BYTE*>(p)+pos,sizeof(T));return value;
+}
+// The structures of the host have no members here, only the places that its code gives away.
+struct Structure {
+    template<class T>T& member(uint32_t at) const {return *reinterpret_cast<T*>(reinterpret_cast<uintptr_t>(this)+at);}
 };
-static_assert(offsetof(Source,texture)==32);
-using Read=uintptr_t(*)(void*,Source*);
+struct Target:Structure { // what the host draws a frame to
+    using Members=host::Layout<See<0x1f0c40,0x8>,See<0x1f0c40,0xc>,See<0x1f0c40,0x14>,See<0x1f0c40,0x20,2>>;
+    void*& service() const {return member<void*>(0);}
+    UINT& w() const {return member<UINT>(Members::at<0x8>());}
+    UINT& h() const {return member<UINT>(Members::at<0xc>());}
+    UINT& format() const {return member<UINT>(Members::at<0x10>());}
+    UINT& samples() const {return member<UINT>(Members::at<0x14>());}
+    ID3D11Texture2D*& texture() const {return member<ID3D11Texture2D*>(Members::at<0x20>());}
+};
+struct Picture:Structure { // decoded, in memory
+    using Members=host::Layout<See<0x1e6320,0x4,2>,See<0x1e6320,0x8>,See<0x1e6320,0xc>,See<0x1e6320,0x10,1>>;
+    UINT& w() const {return member<UINT>(0);}
+    UINT& h() const {return member<UINT>(Members::at<0x4>());}
+    UINT& stride() const {return member<UINT>(Members::at<0x8>());}
+    UINT& format() const {return member<UINT>(Members::at<0xc>());}
+    void*& data() const {return member<void*>(Members::at<0x10>());} // the start of a Memory
+};
+using Read=uintptr_t(*)(void*,Target*);
 using Display=uintptr_t(*)(void*,void*);
 Read readOriginal{};
 Display displayOriginal{};
-const auto base=host::base;
 avihook::Group* hooks{};
 std::atomic<bool> direct{true};
 std::mutex gate;
@@ -65,13 +83,15 @@ struct Layout {
     }
 };
 Layout last{};
+using Panel=host::Layout<See<0x830e0,0xb8>,See<0x830e0,0xe8>>;
 Layout layout(void* target) {
     auto p=static_cast<const unsigned char*>(target);
     Layout v{};
+    // Layout::valid() finds out if these two have moved.
     memcpy(&v.window,p+0x38,sizeof(HWND));
     memcpy(&v.box,p+0x50,sizeof(v.box));
     const int* zoom{};
-    memcpy(&zoom,p+0xe0,sizeof zoom);
+    memcpy(&zoom,p+Panel::at<0xe0>(),sizeof zoom);
     v.zoom=zoom?*zoom:-1;
     return v;
 }
@@ -127,32 +147,34 @@ static_assert(offsetof(VideoTask,callback)==0x58);
 using RenderTask=void(*)(VideoTask*);
 RenderTask renderOriginal{};
 // Only the vector branch of the built-in figure loader draws once per call.
-struct Figure {
-    BYTE pad[0x20];
-    void* path;
-    BYTE file[0x20];
-    UINT kind;
+struct Figure:Structure {
+    using Members=host::Layout<See<0x29bad0,0x20,1>,See<0x29bad0,0x48>>;
+    void*& path() const {return member<void*>(Members::at<0x20>());}
+    UINT& kind() const {return member<UINT>(Members::at<0x48>());}
 };
-struct FigureBuffer {
-    BYTE pad[0x20];
-    void* service;
-    UINT w,h,format,reserved;
-    ID3D11Texture2D* texture;
-    D3D11_TEXTURE2D_DESC desc;
-    UINT pad2;
-    ID3D11RenderTargetView* target;
-    ID3D11ShaderResourceView* resource;
-    ID3D11UnorderedAccessView* access;
+struct FigureBuffer:Structure {
+    static constexpr size_t size=0x88;
+    using Members=host::Layout<See<0x1f4850,0x20>,See<0x1f4850,0x28>,See<0x1f4850,0x2c>,See<0x1f4850,0x30>,See<0x1f4850,0x38>,See<0x1f4850,0x40>,
+        See<0x1f4850,0x70>,See<0x1f4850,0x78>,See<0x1f4850,0x80>,See<0x1f55f0,0x70>,See<0x1f5510,0x78>,See<0x1f56c0,0x80>,See<0x1f56c0,0x38>>;
+    void*& service() const {return member<void*>(Members::at<0x20>());}
+    UINT& w() const {return member<UINT>(Members::at<0x28>());}
+    UINT& h() const {return member<UINT>(Members::at<0x2c>());}
+    UINT& format() const {return member<UINT>(Members::at<0x30>());}
+    ID3D11Texture2D*& texture() const {return member<ID3D11Texture2D*>(Members::at<0x38>());}
+    D3D11_TEXTURE2D_DESC& desc() const {return member<D3D11_TEXTURE2D_DESC>(Members::at<0x40>());}
+    ID3D11RenderTargetView*& target() const {return member<ID3D11RenderTargetView*>(Members::at<0x70>());}
+    ID3D11ShaderResourceView*& resource() const {return member<ID3D11ShaderResourceView*>(Members::at<0x78>());}
+    ID3D11UnorderedAccessView*& access() const {return member<ID3D11UnorderedAccessView*>(Members::at<0x80>());}
 };
-static_assert(offsetof(Figure,kind)==0x48 && offsetof(FigureBuffer,texture)==0x38 && offsetof(FigureBuffer,target)==0x70 && sizeof(FigureBuffer)==0x88);
 void* hostAlloc(size_t size){return reinterpret_cast<void*(*)(size_t)>(host::at<0x2eb4c4>())(size);}
 FigureBuffer* newBuffer(UINT w,UINT h,UINT format){
-    const auto memory=hostAlloc(sizeof(FigureBuffer));
-    memset(memory,0,sizeof(FigureBuffer));
+    constexpr size_t room=FigureBuffer::size+0x100; // it may have grown
+    const auto memory=hostAlloc(room);
+    memset(memory,0,room);
     return reinterpret_cast<FigureBuffer*(*)(void*,UINT,UINT,UINT)>(host::at<0x1f4850>())(memory,w,h,format);
 }
-ID3D11DeviceContext* hostContext(){return *reinterpret_cast<ID3D11DeviceContext**>(*reinterpret_cast<BYTE* const*>(host::at<0x5c2918>())+0x110);}
-template<class T>T field(const void* p,size_t pos=0){
-    T value;memcpy(&value,static_cast<const BYTE*>(p)+pos,sizeof(T));return value;
-}
+using Service=host::Layout<See<0x1f2b30,0x110>,See<0x1ebc40,0x120>,See<0x1f2b30,0x138>>;
+ID3D11DeviceContext* hostContext(){return *reinterpret_cast<ID3D11DeviceContext**>(*reinterpret_cast<BYTE* const*>(host::at<0x5c2918>())+Service::at<0x110>());}
+using Context=host::Layout<See<0x12c6e0,0xc>,See<0x12c6e0,0x10,3>,See<0x1c1690,0x10>,See<0x12c6e0,0x40,2>,See<0x1c1690,0x40>,See<0x12c6e0,0x50>,
+    See<0x136ca0,0x118>,See<0x139d90,0x118>,See<0x294300,0x118>>; // what a filter draws with
 }

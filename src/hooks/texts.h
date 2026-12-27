@@ -1,6 +1,8 @@
 #pragma once
 #include "state.h"
 namespace {
+using Text=host::Layout<See<0x1f7fd0,0x1bc>,See<0x1f8cd0,0x118>,See<0x1f9600,0x3a0>,See<0x1f7d80,0x410>>;
+using Drawing=host::Layout<See<0x29bad0,0x158>,See<0x29ce30,0x158>>; // has the Direct2D factory
 // The host widens every glyph outline with Direct2D on the CPU and opens and flushes a target per text
 // object. While a text is laid out here its outlines go to TextPainter instead. Direct2D opens on the same
 // picture only if something else comes up (emoji, images, strikethrough, a sharp outline) and draws the rest.
@@ -15,14 +17,14 @@ struct TextPass {
     std::unique_lock<std::mutex> lock{figureGate,std::defer_lock};
     bool native=false;
     explicit TextPass(FigureBuffer* target):out(target){
-        canvas.dc=field<ID2D1DeviceContext*>(field<void*>(host::at<0x5c2918>()),0x120);
-        const auto factory=field<ID2D1Factory*>(field<void*>(host::at<0x5c2808>()),0x158);
+        canvas.dc=field<ID2D1DeviceContext*>(field<void*>(host::at<0x5c2918>()),Service::at<0x120>());
+        const auto factory=field<ID2D1Factory*>(field<void*>(host::at<0x5c2808>()),Drawing::at<0x158>());
         factory->QueryInterface(IID_PPV_ARGS(&guard));
         // Direct2D's lock first: the UI thread can hold it, but never asks for it under figureGate.
         guard->Enter();
         lock.lock();
         watchOutlines(factory);
-        if(watching && textPainter.begin(out->texture))textPass=this;
+        if(watching && textPainter.begin(out->texture()))textPass=this;
     }
     void open(){
         if(native)return;
@@ -47,7 +49,7 @@ void renderText(BYTE* text,FigureBuffer* out){
     const auto site=_ReturnAddress();
     // All three callers have just cleared the picture: a text, one split into characters and a script.
     if((site!=host::at<0x1bbb07>() && site!=host::at<0x1bca06>() && site!=host::at<0x27a359>()) || !gpuTexts || !watching || !direct ||
-       !out->texture || !field<int>(text,0x1bc))return textOriginal(text,out);
+       !out->texture() || !field<int>(text,Text::at<0x1bc>()))return textOriginal(text,out);
     {
         TextPass pass(out);
         if(textPass){
@@ -105,7 +107,7 @@ void drawOutline(Canvas* canvas,ID2D1Geometry* shape,ID2D1Brush* fill,float x,fl
     }
     preview::ComPtr<ID2D1PathGeometry> real;
     if(ours){
-        if(FAILED(createPathOriginal(field<ID2D1Factory*>(field<void*>(host::at<0x5c2808>()),0x158),&real)) || !glyphOutline.copyTo(real.Get()))return;
+        if(FAILED(createPathOriginal(field<ID2D1Factory*>(field<void*>(host::at<0x5c2808>()),Drawing::at<0x158>()),&real)) || !glyphOutline.copyTo(real.Get()))return;
         shape=real.Get();
     }
     outlineOriginal(canvas,shape,fill,x,y,line,width,style,transform);
@@ -114,7 +116,7 @@ using ColorGlyph=bool(*)(BYTE*,float,float);
 ColorGlyph colorOriginal{};
 bool colorGlyph(BYTE* text,float x,float y){
     if(textPass && !textPass->native){
-        auto font=reinterpret_cast<IUnknown*(*)(BYTE*)>(host::at<0x1feee0>())(text+(field<void*>(text,0x118)?0x118:0x58));
+        auto font=reinterpret_cast<IUnknown*(*)(BYTE*)>(host::at<0x1feee0>())(text+(field<void*>(text,Text::at<0x118>())?Text::at<0x118>():0x58));
         preview::ComPtr<IDWriteFontFace2> face;
         if(SUCCEEDED(font->QueryInterface(IID_PPV_ARGS(&face))) && !face->IsColorFont())return false;
         textPass->open();
@@ -124,13 +126,13 @@ bool colorGlyph(BYTE* text,float x,float y){
 using TextImage=void(*)(BYTE*,float,float);
 TextImage imageOriginal{};
 void textImage(BYTE* text,float x,float y){
-    if(textPass && field<void*>(text,0x3a0))textPass->open();
+    if(textPass && field<void*>(text,Text::at<0x3a0>()))textPass->open();
     imageOriginal(text,x,y);
 }
 using StrikeLine=void(*)(BYTE*);
 StrikeLine strikeOriginal{};
 void strikeLine(BYTE* text){
-    if(textPass && field<BYTE>(text,0x410))textPass->open();
+    if(textPass && field<BYTE>(text,Text::at<0x410>()))textPass->open();
     strikeOriginal(text);
 }
 }

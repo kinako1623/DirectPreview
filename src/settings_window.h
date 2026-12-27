@@ -91,7 +91,7 @@ INT_PTR CALLBACK settingsDialog(HWND w,UINT message,WPARAM wp,LPARAM){
     else if(id==IDC_ALL_ON || id==IDC_ALL_OFF || id==IDC_DEFAULTS){
         for(const auto& o:options)
             if(id==IDC_DEFAULTS)CheckDlgButton(w,o.id,o.initial);
-            else if(o.id>=IDC_AHEAD)CheckDlgButton(w,o.id,id==IDC_ALL_ON);
+            else if(o.id>=IDC_AHEAD && o.id<=IDC_TAGS)CheckDlgButton(w,o.id,id==IDC_ALL_ON);
         if(id==IDC_DEFAULTS){CheckDlgButton(w,IDC_NESTED,TRUE);SetDlgItemTextW(w,IDC_LIMIT_MB,L"");}
         enableChecks(w);
     }

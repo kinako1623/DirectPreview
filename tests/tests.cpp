@@ -770,29 +770,100 @@ void testModels(ID3D11Device* dev){
     modelContext->ClearState();modelContext->Flush();modelContext.Reset();
     puts("PASS: model vertices converted like the host, sent once and released with the model");
 }
-// The builds kept next to AviHook: everything has to be found in the ones that are supported, and nothing be
-// accepted in the older ones, whose preview code differs.
+// The known functions, but one in four cannot be recognised by its body, and one in eight of all instructions differs.
+template<int phase>struct Blurred:Known{
+    static constexpr auto functions=[]{
+        std::array<avihook::KnownFunction,std::size(Known::functions)> all{};
+        for(size_t i=0;i<all.size();i++){
+            all[i]=Known::functions[i];
+            if(i%4==phase){all[i].exact=~all[i].exact;all[i].loose=0;}
+        }
+        return all;
+    }();
+    static constexpr auto tokens=[]{
+        std::array<uint16_t,std::size(Known::tokens)> all{};
+        uint32_t random=phase+1;
+        for(size_t i=0;i<all.size();i++){
+            random=random*1664525u+1013904223u;
+            all[i]=random>>29?Known::tokens[i]:uint16_t(random>>8);
+        }
+        return all;
+    }();
+};
+// A tolerant search may miss something, but whatever it returns has to be right.
+template<int phase>void testGuesses(const nsb::Image& image,int& right,int& lost){
+    using avihook::Match;
+    using host::See;
+    using Guess=avihook::Build<Blurred<phase>>;
+    host::Build::find(image);
+    Guess::find(image,true);
+    for(const auto& p:Known::places){
+        const auto truth=host::Build::rva(p.name),guess=Guess::rva(p.name);
+        assert(!guess || !truth || guess==truth);
+        if(guess && Guess::match(p.name)==Match::similar)right++;
+        lost+=truth && !guess;
+    }
+    const auto same=[](auto known,auto guessed){
+        using A=decltype(known);using B=decltype(guessed);
+        (void)A::template at<0x4c8>();(void)B::template at<0x4c8>();
+        assert(!A::sound() || !B::sound() || A::template at<0x4c8>()==B::template at<0x4c8>());
+    };
+    same(host::Layout<See<0x28ba70,0x4a8>,See<0x28ba70,0x4e0>>{},typename Guess::template Layout<See<0x28ba70,0x4a8>,See<0x28ba70,0x4e0>>{});
+}
+// The builds kept next to AviHook: everything has to be found in the ones that are supported. Structures have grown
+// twice in them, so where their members went is known.
 void testBuilds(){
     namespace fs=std::filesystem;
+    using host::See;
+    using Build=host::Build;
+    using avihook::Match;
+    using Movie=host::Layout<See<0x1b9570,0xc0>>;
+    using Player=host::Layout<See<0x28ba70,0x3a8>,See<0x28ba70,0x4c0>,See<0x28ba70,0x4e0>>;
+    using Mixed=host::Layout<See<0x28ba70,0x3a8>,See<0x28ba70,0x4c0>>;
     wchar_t given[1024]{};
     const auto n=GetEnvironmentVariableW(L"AVIHOOK_VERSIONS",given,1024);
     const fs::path versions=n && n<1024?given:L"../../AviHook/versions";
     std::error_code e;
-    int supported=0,refused=0;
+    int supported=0,older=0,right=0,lost=0;
     for(auto& folder:fs::directory_iterator(versions,e)){
         const auto image=nsb::Image::fromFile((folder.path()/"aviutl2.exe").c_str());
         if(!image)continue;
         const auto version=folder.path().filename().string();
-        const bool found=host::find(*image);
-        assert(found==(version>="2.1.21"));
-        if(found){
-            supported++;
-            assert(!version.starts_with("2.1.22") || std::all_of(std::begin(host::places),std::end(host::places),[](auto& p){return host::rva(p.name)==p.name;}));
-            assert(host::entry(*image,0x1f0c40).starts_with("48 89 5C 24 18 55 56 57 48 83 EC 50 48 8B 05"));
+        testGuesses<0>(*image,right,lost);testGuesses<1>(*image,right,lost);testGuesses<2>(*image,right,lost);testGuesses<3>(*image,right,lost);
+        Build::find(*image);
+        assert(Build::functions(Match::none).empty()==(version>="2.1.21"));
+        if(version<"2.1.21"){
+            older++;
+            assert(Build::functions(Match::none).size()<8 && Build::rva(0x29090)); // the rest is not lost with them
+            if(version.starts_with("2.1.18")){
+                assert(Build::match(0x28ba70)==Match::loose);
+                assert(Player::sound() && Player::at<0x3a8>()==0x3a8 && Player::at<0x4c8>()==0x478 && Player::at<0x4e0>()==0x490);
+                (void)Mixed::at<0x400>(); // somewhere between the members that moved and those that did not
+                assert(!Mixed::sound());
+            }
+            continue;
         }
-        else refused++;
+        supported++;
+        const bool grown=version>="2.1.24";
+        assert((Build::match(0x1b9570)==Match::loose)==grown && Movie::sound() && Movie::at<0xc0>()==(grown?0xd0u:0xc0u));
+        assert(Player::sound() && Player::at<0x4c8>()==0x4c8);
+        if(version!="2.1.22")continue;
+        assert(std::all_of(std::begin(Known::places),std::end(Known::places),[](auto& p){return Build::rva(p.name)==p.name;}));
+        // A changed instruction takes this function away and no other. A changed member is found again.
+        auto edited=image->copy();
+        const auto byte=[&](uint32_t at)->uint8_t&{return const_cast<uint8_t&>(*edited.at(at));};
+        byte(0x1b9570+0x3b)^=1; // mov rsi,[rdi+0xc0]
+        Build::find(edited);
+        assert(Build::functions(Match::none)==std::vector<uint32_t>{0x1b9570} && !Build::rva(0x1b9570) && !Movie::sound());
+        byte(0x1b9570+0x3b)^=1;
+        byte(0x1b9570+0x3e)=0xe8;
+        Build::find(edited);
+        assert(Build::match(0x1b9570)==Match::loose && Movie::sound() && Movie::at<0xc0>()==0xe8);
+        assert(Build::functions(Match::none).empty() && Build::functions(Match::loose).size()==1);
     }
-    printf("%s: %d AviUtl2 builds resolved, %d older ones refused\n",supported?"PASS":"SKIP",supported,refused);
+    printf("%s: %d AviUtl2 builds resolved, %d older ones in part\n",supported?"PASS":"SKIP",supported,older);
+    printf("%s: %d places guessed right, %d not found, none wrong\n",supported?"PASS":"SKIP",right,lost);
+    assert(!supported || right>lost*3);
 }
 // A script kept in parsed form has to do what a freshly parsed one does.
 void testScripts(){
