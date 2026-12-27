@@ -87,5 +87,3 @@
 ## 0.5.0 以前
 
 - 映像を Direct3D 11 で直接表示する最初の試作です。
-
-各バージョンの測定値と確認した内容は、[タグ v0.17.0-beta の CHANGELOG.md](https://github.com/kinako1623/PreviewDirect/blob/v0.17.0-beta/CHANGELOG.md) にあります。
