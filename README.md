@@ -108,24 +108,26 @@ AviUtl2 のプレビュー再生と、シーンの入れ子を速くするプラ
 
 ## ビルド
 
-Visual Studio の C++ ツールと Windows SDK を用意し、build.cmd を実行します。ほかに必要なソースはすべて含めています。結果は build フォルダーに出ます。途中の試験で GPU を使います。
+Visual Studio の C++ ツールと Windows SDK を用意し、build.cmd を実行します。ほかに必要なソースはすべて含めています。結果は build フォルダーに出ます。途中のテストで GPU を使います。
 
 | フォルダー | 内容 |
 | --- | --- |
-| avihook | 本体の関数を探して書き換える処理。AviHook から必要なファイルだけを取り込みました。 |
-| nested | シーンの入れ子の処理。NestedSceneBoost から取り込みました。 |
-| third_party/minhook | MinHook |
-| sdk | AviUtl2 Plugin SDK |
+| src | プラグインの本体と設定ウィンドウ |
+| src/shaders | HLSL |
+| src/avihook | 本体の関数を探して書き換える処理。AviHook から取り込みました。 |
+| src/nested | シーンの入れ子の処理。NestedSceneBoost から取り込みました。 |
+| tests | build.cmd が実行するテスト |
+| tools | ビルド環境の読み込みと、AviUtl2 の新しいバージョンに対応するための道具 |
+| third_party | AviUtl2 Plugin SDK と MinHook |
 
 配布用のファイルは `rebuild.cmd 新しいフォルダー` で作ります。コミット済みの内容だけを使うので、同じコンパイラーなら同じファイルになります。
 
-過去の変更、測定値、確認した内容は CHANGELOG.md にあります。
-
 ## ライセンス
 
-MIT ライセンスです。著作権表示とライセンス文を残せば、商用を含めて自由に使用、改変、再配布できます。無保証です。全文は LICENSE にあります。
+[MIT ライセンス](LICENSE)です。著作権表示とライセンス文を残せば、商用を含めて自由に使用、改変、再配布できます。無保証です。
 
-次のソフトウェアを含みます。再配布するときは、それぞれのライセンス文も付けてください。配布用の zip には入っています。
+MinHook と AviUtl2 Plugin SDK を含みます。再配布するときは [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) も付けてください。
 
-- MinHook: BSD 2-Clause License。全文は third_party/minhook/LICENSE.txt にあります。
-- AviUtl2 Plugin SDK: MIT License。全文は sdk/license.txt にあります。
+## 更新履歴
+
+[CHANGELOG.md](CHANGELOG.md) にあります。

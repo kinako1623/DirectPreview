@@ -1,6 +1,6 @@
-"""Generate addresses.h: how to find in any AviUtl2 build what the sources name by its 2.1.22 address.
+"""Generate src/addresses.h: how to find in any AviUtl2 build what the sources name by its 2.1.22 address.
 
-    uvx --with numpy --with pefile --with capstone python addresses.py [AviHook/versions]
+    uvx --with numpy --with pefile --with capstone python tools/addresses.py [AviHook/versions]
 
 A function is known by its size and a hash of its body without the operands that move between builds. Everything
 else (globals, tables, small helpers) is read from an operand inside such a function. Every build found in the
@@ -17,7 +17,8 @@ import numpy as np
 import pefile
 from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_REG_RIP
 
-HERE = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parent.parent
+SOURCES = [p for p in (ROOT / "src/plugin.cpp", ROOT / "dev/meter.cpp") if p.exists()]  # dev is not in the repository
 REFERENCE = "2.1.22"
 REWRITTEN = {0x1e7090}  # not the same in every supported build, so only the operand that calls it leads there
 
@@ -86,10 +87,10 @@ def operands(exe, function):
 
 
 def main():
-    versions = Path(sys.argv[1]) if len(sys.argv) > 1 else HERE.parent / "AviHook" / "versions"
+    versions = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT.parent / "AviHook" / "versions"
     exes = {p.parent.name: Exe(p) for p in sorted(versions.glob("*/aviutl2.exe"))}
     old = exes[REFERENCE]
-    text = "".join((HERE / n).read_text(encoding="utf-8") for n in ("plugin.cpp", "meter.cpp"))
+    text = "".join(p.read_text(encoding="utf-8") for p in SOURCES)
     wanted = sorted({int(x, 16) for x in re.findall(r"\b0x[0-9a-f]{5,6}\b", text)})
     functions, places = {}, {}
     first, last = old.functions[0][0], old.functions[-1][1]
@@ -166,7 +167,7 @@ def main():
     out += ["};", "inline constexpr Place places[]={"]
     out += [f"{{{rva:#x},{used.index(f)},{at},{end}}}," for rva, (f, at, end) in sorted(places.items())]
     out += ["};", "}", ""]
-    (HERE / "addresses.h").write_text("\n".join(out), encoding="utf-8", newline="\n")
+    (ROOT / "src/addresses.h").write_text("\n".join(out), encoding="utf-8", newline="\n")
     print(f"{len(places)} addresses, {len(used)} functions, {len(masks)} masked operands")
     for name, exe in exes.items():
         at = {}
