@@ -1,5 +1,0 @@
-{"project":"Orbit-4K60.aup2","plays":[
- {"label":"warmup","options":{"proxy":0}},
- {"label":"min-norecover","options":{"proxy":0,"recover":0},"events":[{"at":1.0,"action":"minimize"},{"at":2.0,"action":"restore"}]},
- {"label":"min-recover","options":{"proxy":0,"recover":1},"events":[{"at":1.0,"action":"minimize"},{"at":2.0,"action":"restore"}]}
-]}

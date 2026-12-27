@@ -1,5 +1,0 @@
-{"project":"Orbit-6K60.aup2","plays":[
- {"label":"first","options":{"proxy":0}},
- {"label":"old","options":{"proxy":0,"seed":0}},
- {"label":"seed","options":{"proxy":0,"seed":1}}
-]}
