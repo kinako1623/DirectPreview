@@ -111,7 +111,7 @@ AviUtl2 を終了し、Plugin フォルダから `PreviewDirect.aux2` と `Previ
 
 </details>
 
-### 不具合の報告
+## 不具合の報告
 
 [Issues](https://github.com/kinako1623/PreviewDirect/issues) または Discord（`kinakomotii1219`）へ、以下の情報を添えて報告してください。
 
