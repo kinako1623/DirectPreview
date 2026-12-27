@@ -15,21 +15,21 @@ void logChanges(){
     if(!guessed.empty())nsb::log(L"PreviewDirect: 寛容モードで、近いものを使った関数%ls",guessed.c_str());
     if(!missing.empty())nsb::log(L"PreviewDirect: 見つからない関数%ls。これを使う機能は働きません",missing.c_str());
 }
-bool mayGuess=true; // use functions that are only similar to the known ones
+bool noGuesses=false; // leave out functions that are only similar to the known ones
 bool install() try {
     wchar_t file[32768]{};
     auto n=GetModuleFileNameW(nullptr,file,32768);
     if(!n || n>=32768)return false;
     auto disk=nsb::Image::fromFile(file);
     if(!disk)return false;
-    host::Build::find(*disk,mayGuess);
+    host::Build::find(*disk,noGuesses);
     logChanges();
     rdata=nsb::Image::fromModule(GetModuleHandleW(nullptr))->section(".rdata");
     // Each part asks for every place it uses and for the structures it reads, and is left out if the host has changed
     // there or another plugin has patched it. The others go on without it.
-    const auto same=[&](std::initializer_list<uint32_t> names){return host::Build::ready(*disk,names,avihook::Match::similar);};
+    const auto same=[&](std::initializer_list<uint32_t> names){return host::Build::ready(*disk,names);};
     // For what depends on more than the calls and members that See names: no guesses.
-    const auto sure=[&](std::initializer_list<uint32_t> names){return host::Build::ready(*disk,names);};
+    const auto sure=[&](std::initializer_list<uint32_t> names){return host::Build::ready(*disk,names,avihook::Match::loose);};
     const auto exact=[&](std::initializer_list<uint32_t> names){return host::Build::ready(*disk,names,avihook::Match::exact);};
     auto folder=fs::path(file).parent_path();
     if(fs::is_regular_file(folder/L"PreviewBench.flag")){

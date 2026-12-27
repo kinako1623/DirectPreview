@@ -2,6 +2,7 @@
 #pragma once
 #include "resolve.h"
 struct Known {
+static constexpr bool tolerant=true;
 static constexpr avihook::KnownFunction functions[]={
 {0x134f0,0x8902a645a70c5f51,0x8902a645a70c5f51,125,0,0,0,0,0,38,1,1,0,-1,0,0},
 {0x13570,0x9c7ddb33a3a79349,0x9c7ddb33a3a79349,492,0,16,0,0,38,126,3,1,0,-1,0,0},

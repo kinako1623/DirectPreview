@@ -795,8 +795,8 @@ template<int phase>void testGuesses(const nsb::Image& image,int& right,int& lost
     using avihook::Match;
     using host::See;
     using Guess=avihook::Build<Blurred<phase>>;
-    host::Build::find(image);
-    Guess::find(image,true);
+    host::Build::find(image,true);
+    Guess::find(image);
     for(const auto& p:Known::places){
         const auto truth=host::Build::rva(p.name),guess=Guess::rva(p.name);
         assert(!guess || !truth || guess==truth);
@@ -830,7 +830,7 @@ void testBuilds(){
         if(!image)continue;
         const auto version=folder.path().filename().string();
         testGuesses<0>(*image,right,lost);testGuesses<1>(*image,right,lost);testGuesses<2>(*image,right,lost);testGuesses<3>(*image,right,lost);
-        Build::find(*image);
+        Build::find(*image,true);
         assert(Build::functions(Match::none).empty()==(version>="2.1.21"));
         if(version<"2.1.21"){
             older++;
@@ -853,11 +853,11 @@ void testBuilds(){
         auto edited=image->copy();
         const auto byte=[&](uint32_t at)->uint8_t&{return const_cast<uint8_t&>(*edited.at(at));};
         byte(0x1b9570+0x3b)^=1; // mov rsi,[rdi+0xc0]
-        Build::find(edited);
+        Build::find(edited,true);
         assert(Build::functions(Match::none)==std::vector<uint32_t>{0x1b9570} && !Build::rva(0x1b9570) && !Movie::sound());
         byte(0x1b9570+0x3b)^=1;
         byte(0x1b9570+0x3e)=0xe8;
-        Build::find(edited);
+        Build::find(edited,true);
         assert(Build::match(0x1b9570)==Match::loose && Movie::sound() && Movie::at<0xc0>()==0xe8);
         assert(Build::functions(Match::none).empty() && Build::functions(Match::loose).size()==1);
     }

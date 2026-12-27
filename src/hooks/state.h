@@ -21,6 +21,7 @@
 #include <unordered_map>
 #include <unordered_set>
 namespace {
+#define PREVIEW_VERSION L"0.17.2"
 // What the hooks share: the state of a playback, its options and counts, and the structures of the host.
 namespace fs=std::filesystem;
 using host::See;

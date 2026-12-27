@@ -14,7 +14,7 @@
 // body, the offsets of structure members are left out too. A function found that way does what it did, but a
 // structure that it uses has changed. Layout reads from the code where the members are now.
 //
-// If find() is told to tolerate changes, it then looks for the most similar function between the known ones before and
+// If the table was written with --tolerant, find() then looks for the most similar function between the known ones before and
 // behind it, lines up the instructions of both, and takes places and members from the instructions that belong together.
 // Nothing tells whether such a function still does the same.
 namespace avihook {
@@ -78,6 +78,117 @@ inline std::vector<int> align(std::span<const uint16_t> a,std::span<const uint16
     return to;
 }
 
+// What a tolerant search knows about a function, see describe().
+struct KnownBody {
+    uint32_t size;
+    uint8_t inputs;      // see inputs() in decode.h
+    uint8_t family,rank; // how many functions of the known build are nearly the same, and which of them this is
+    std::span<const uint16_t> tokens;
+};
+struct Followed {
+    uint32_t start,size;
+    std::vector<Instruction> code;
+    std::vector<int> to;
+    std::span<const uint16_t> known;
+    // The instruction that belongs to a known one, if two next to it do too or there is no other like it.
+    const Instruction* operator[](size_t i) const {
+        if(i>=to.size() || to[i]<0) return nullptr;
+        size_t from=i,until=i;
+        while(from && to[from-1]==to[from]-1 && until-from<2) --from;
+        while(until+1<to.size() && to[until+1]==to[until]+1 && until-from<2) ++until;
+        const auto alone=[&](const auto& all,auto token){return std::count_if(all.begin(),all.end(),token)==1;};
+        if(until-from<2 && !(alone(known,[&](uint16_t t){return t==known[i];}) &&
+                             alone(code,[&](const Instruction& c){return c.token==known[i];}))) return nullptr;
+        return &code[to[i]];
+    }
+};
+class Bodies {
+    struct Decoded { std::vector<Instruction> code; std::vector<uint16_t> tokens,sorted; };
+    struct Candidate { double score; size_t body; std::vector<int> to; };
+    std::vector<Decoded> decoded;
+    std::span<const RUNTIME_FUNCTION> table;
+    // How similar a function has to be, how much more than the next one, or else how similar all the nearly equal ones are.
+    static constexpr double least=0.8,lead=0.1,twin=0.9;
+
+    // In the order of their addresses.
+    std::vector<Candidate> candidates(uint32_t size,std::span<const uint16_t> known,double worst) {
+        std::vector<Candidate> found;
+        std::vector<uint16_t> bag(known.begin(),known.end());
+        std::sort(bag.begin(),bag.end());
+        for(size_t k=0;k<all.size();++k) {
+            if(all[k].size()*3<size || all[k].size()>size_t{3}*size) continue;
+            const auto& d=decode(k);
+            std::vector<uint16_t> common;
+            std::set_intersection(bag.begin(),bag.end(),d.sorted.begin(),d.sorted.end(),std::back_inserter(common));
+            const auto share=[&](size_t same){return 2.0*double(same)/double(known.size()+d.code.size());};
+            if(share(common.size())<worst) continue;
+            auto to=align(known,d.tokens);
+            const auto score=share(size_t(std::count_if(to.begin(),to.end(),[](int i){return i>=0;})));
+            if(score>=worst) found.push_back({score,k,std::move(to)});
+        }
+        return found;
+    }
+    const Decoded& decode(size_t k) {
+        auto& d=decoded[k];
+        if(d.code.empty()) {
+            d.code=instructions(image,table,image.rva(all[k].data()),all[k].size());
+            for(const auto& i:d.code) d.tokens.push_back(i.token);
+            d.sorted=d.tokens;
+            std::sort(d.sorted.begin(),d.sorted.end());
+        }
+        return d;
+    }
+public:
+    const nsb::Image& image;
+    const std::vector<std::span<const uint8_t>> all;
+
+    explicit Bodies(const nsb::Image& host):table(functions(host)),image(host),all(bodies(host)){decoded.resize(all.size());}
+    // The function between two addresses that is most like the known one. If another one calls it, only the one at that address.
+    std::optional<Followed> similar(const KnownBody& f,uint32_t low=0,uint32_t high=UINT32_MAX,int64_t only=0) {
+        const auto found=candidates(f.size,f.tokens,least-lead);
+        const auto fits=[&](const Candidate& c){const auto at=image.rva(all[c.body].data());return at>low && at<high && (!only || at==only);};
+        const Candidate* best=nullptr;
+        double second=0;
+        for(const auto& c:found) if(fits(c)) {
+            if(best && c.score<=best->score) second=(std::max)(second,c.score);
+            else {if(best) second=best->score;best=&c;}
+        }
+        if(best && !only && best->score-second<lead) {
+            // Several are nearly the same. Count them off, if there are as many as there were.
+            std::vector<const Candidate*> twins;
+            for(const auto& c:found) if(c.score>=twin) twins.push_back(&c);
+            best=twins.size()==f.family && fits(*twins[f.rank])?twins[f.rank]:nullptr;
+        }
+        // It must also take as many arguments, or whoever calls it would pass garbage.
+        if(!best || best->score<least || inputs(decoded[best->body].code)!=f.inputs) return std::nullopt;
+        return Followed{image.rva(all[best->body].data()),uint32_t(all[best->body].size()),decoded[best->body].code,best->to,f.tokens};
+    }
+    // What to know about a function to find it with similar(). The tokens stay here.
+    KnownBody describe(uint32_t rva) {
+        const auto body=std::find_if(all.begin(),all.end(),[&](auto code){return image.rva(code.data())==rva;});
+        if(body==all.end()) throw std::runtime_error("RVA is not the start of a function");
+        const auto index=size_t(body-all.begin());
+        const auto& d=decode(index);
+        KnownBody f{uint32_t(body->size()),inputs(d.code),0,0,d.tokens};
+        const auto twins=candidates(f.size,f.tokens,twin);
+        if(twins.size()<256) for(const auto& c:twins) {
+            if(c.body==index) f.rank=f.family;
+            ++f.family;
+        }
+        return f;
+    }
+};
+// For code that AviHook generates: the pattern of the function that is most like one of the known ones, or nothing.
+inline std::string similarPattern(const nsb::Image& image,std::initializer_list<KnownBody> known) try {
+    Bodies all(image);
+    uint32_t rva=0;
+    for(const auto& f:known) if(const auto found=all.similar(f)) {
+        if(rva && rva!=found->start) return {};
+        rva=found->start;
+    }
+    return rva?derive({{image,rva}}):std::string{};
+} catch(const std::exception&) {return {};}
+
 // A member that the code of a function uses: the function and the offset, both as in the known build. If the function
 // uses that offset in more than one structure, the third number picks one of these instructions, counted from 1.
 template<uint32_t function,uint32_t offset,uint32_t which=0> struct See {};
@@ -85,8 +196,6 @@ template<uint32_t function,uint32_t offset,uint32_t which=0> struct See {};
 template<class Known> class Build {
     static constexpr size_t functionCount=std::size(Known::functions),placeCount=std::size(Known::places),
         memberCount=std::size(Known::members);
-    static constexpr double least=0.8,lead=0.1,twin=0.9; // how similar a function has to be, how much more than the next one, or
-                                                         // else how similar all the nearly equal ones are
     static constexpr int unknown=INT_MIN,disputed=INT_MIN+1;
     static constexpr uint32_t disagreed=UINT32_MAX;
     static inline const uint8_t* const base=reinterpret_cast<const uint8_t*>(GetModuleHandleW(nullptr));
@@ -127,30 +236,11 @@ template<class Known> class Build {
         return {exact,loose};
     }
 
-    struct Followed {
-        std::vector<Instruction> code;
-        std::vector<int> to;
-        std::span<const uint16_t> known;
-        // The instruction that belongs to a known one, if two next to it do too or there is no other like it.
-        const Instruction* operator[](size_t i) const {
-            if(i>=to.size() || to[i]<0) return nullptr;
-            size_t from=i,until=i;
-            while(from && to[from-1]==to[from]-1 && until-from<2) --from;
-            while(until+1<to.size() && to[until+1]==to[until]+1 && until-from<2) ++until;
-            const auto alone=[&](const auto& all,auto token){return std::count_if(all.begin(),all.end(),token)==1;};
-            if(until-from<2 && !(alone(known,[&](uint16_t t){return t==known[i];}) &&
-                                 alone(code,[&](const Instruction& c){return c.token==known[i];}))) return nullptr;
-            return &code[to[i]];
-        }
-    };
     static int64_t linked(const nsb::Image& image,const KnownFunction& f) {
         return int64_t(starts[f.parent])+f.next+read(image.at(starts[f.parent]+f.at));
     }
-    static std::map<size_t,Followed> follow(const nsb::Image& image,const std::vector<std::span<const uint8_t>>& all) {
+    static std::map<size_t,Followed> follow(Bodies& bodies) {
         std::map<size_t,Followed> result;
-        const auto table=avihook::functions(image);
-        struct Decoded { std::vector<Instruction> code; std::vector<uint16_t> tokens,sorted; };
-        std::vector<Decoded> decoded(all.size());
         std::array<size_t,functionCount> order;
         std::iota(order.begin(),order.end(),size_t{0});
         std::sort(order.begin(),order.end(),[](size_t a,size_t b){return Known::functions[a].name<Known::functions[b].name;});
@@ -162,62 +252,26 @@ template<class Known> class Build {
             for(size_t k=n;k-- && !low;) if(matches[order[k]]!=Match::none) low=starts[order[k]];
             for(size_t k=n+1;k<functionCount && high==UINT32_MAX;++k) if(matches[order[k]]!=Match::none) high=starts[order[k]];
             const auto& f=Known::functions[index];
-            const std::span<const uint16_t> known(std::data(Known::tokens)+f.firstToken,f.tokens);
             const bool called=f.parent>=0 && matches[f.parent]>=Match::loose;
-            const auto caller=called?linked(image,f):0;
-            std::vector<uint16_t> bag(known.begin(),known.end());
-            std::sort(bag.begin(),bag.end());
-            struct Candidate { double score; size_t body; std::vector<int> to; bool fits; };
-            std::vector<Candidate> candidates; // in the order of their addresses
-            for(size_t k=0;k<all.size();++k) {
-                const auto size=all[k].size();
-                if(size*3<f.size || size>size_t{3}*f.size) continue;
-                const auto start=image.rva(all[k].data());
-                auto& d=decoded[k];
-                if(d.code.empty()) {
-                    d.code=instructions(image,table,start,size);
-                    for(const auto& i:d.code) d.tokens.push_back(i.token);
-                    d.sorted=d.tokens;
-                    std::sort(d.sorted.begin(),d.sorted.end());
-                }
-                std::vector<uint16_t> common;
-                std::set_intersection(bag.begin(),bag.end(),d.sorted.begin(),d.sorted.end(),std::back_inserter(common));
-                const auto share=[&](size_t same){return 2.0*double(same)/double(known.size()+d.code.size());};
-                if(share(common.size())<least-lead) continue;
-                auto to=align(known,d.tokens);
-                const auto score=share(size_t(std::count_if(to.begin(),to.end(),[](int i){return i>=0;})));
-                candidates.push_back({score,k,std::move(to),start>low && start<high && (!called || start==caller)});
-            }
-            const Candidate* best=nullptr;
-            double second=0;
-            for(const auto& c:candidates) if(c.fits) {
-                if(best && c.score<=best->score) second=(std::max)(second,c.score);
-                else {if(best) second=best->score;best=&c;}
-            }
-            if(best && !called && best->score-second<lead) {
-                // Several are nearly the same. Count them off, if there are as many as there were.
-                std::vector<const Candidate*> twins;
-                for(const auto& c:candidates) if(c.score>=twin) twins.push_back(&c);
-                best=twins.size()==f.family && twins[f.rank]->fits?twins[f.rank]:nullptr;
-            }
-            // It must also take as many arguments, or whoever calls it would pass garbage.
-            if(!best || best->score<least || inputs(decoded[best->body].code)!=f.inputs) continue;
-            const auto body=all[best->body];
-            starts[index]=image.rva(body.data());
-            sizes[index]=uint32_t(body.size());
+            auto like=bodies.similar({f.size,f.inputs,f.family,f.rank,{std::data(Known::tokens)+f.firstToken,f.tokens}},
+                low,high,called?linked(bodies.image,f):0);
+            if(!like) continue;
+            starts[index]=like->start;
+            sizes[index]=like->size;
             matches[index]=Match::similar;
-            result.emplace(index,Followed{decoded[best->body].code,best->to,known});
+            result.emplace(index,std::move(*like));
         }
         return result;
     }
 
 public:
-    // Looks everything up. A function that is missing takes only what depends on it with it, see ready().
-    static void find(const nsb::Image& image,bool tolerant=false) {
+    // Looks everything up. A function that is missing takes only what depends on it with it, see ready(). Whether to take
+    // similar functions is decided when resolve.py writes the table. strict leaves them out all the same.
+    static void find(const nsb::Image& image,bool strict=false) {
         matches.fill(Match::none);found.fill(0);shifts.fill(unknown);
         std::multimap<size_t,std::span<const uint8_t>> bySize;
-        const auto all=bodies(image);
-        for(const auto code:all) bySize.emplace(code.size(),code);
+        Bodies all(image);
+        for(const auto code:all.all) bySize.emplace(code.size(),code);
         for(size_t i=0;i<functionCount;++i) {
             const auto& f=Known::functions[i];
             if(f.parent>=0 && matches[f.parent]==Match::none) continue;
@@ -235,7 +289,8 @@ public:
             if(hits[0]==1){starts[i]=at[0];matches[i]=Match::exact;}
             else if(!hits[0] && hits[1]==1 && f.loose){starts[i]=at[1];matches[i]=Match::loose;}
         }
-        const auto followed=tolerant && std::count(matches.begin(),matches.end(),Match::none)?follow(image,all):std::map<size_t,Followed>{};
+        std::map<size_t,Followed> followed;
+        if constexpr(Known::tolerant) if(!strict && std::count(matches.begin(),matches.end(),Match::none)) followed=follow(all);
         // Ask the functions that are the same first, and similar ones only for what is still missing.
         for(const bool similar:{false,true}) for(size_t i=0,first=0;i<placeCount;++i) {
             const auto& p=Known::places[i];
@@ -286,9 +341,9 @@ public:
     }
 
     // Whether the running host has the functions that hold these places, in memory as in its file. Ask for every name
-    // before using it. Match::exact also rules out that a structure used there has changed, and Match::similar takes
-    // functions that find() has only guessed.
-    static bool ready(const nsb::Image& file,std::initializer_list<uint32_t> names,Match worst=Match::loose) {
+    // before using it. Match::exact also rules out that a structure used there has changed, and Match::loose that
+    // the function is only a similar one.
+    static bool ready(const nsb::Image& file,std::initializer_list<uint32_t> names,Match worst=Match::similar) {
         const auto text=file.section(".text");
         const auto same=[&](uint32_t rva,size_t size){return !std::memcmp(file.at(rva),base+rva,size);};
         return std::all_of(names.begin(),names.end(),[&](uint32_t name) {
@@ -303,7 +358,7 @@ public:
 
     // Where the members of a structure are that the plugin reads itself. Name for each offset a function that uses it,
     // or one below and one above: if both have moved by the same distance, so has everything between them.
-    // Offsets below 0x80 are part of the body, so if one of them moves, only a tolerant find() gets the function.
+    // Offsets below 0x80 are part of the body, so if one of them moves, only a tolerant search gets the function.
     template<class...> struct Layout;
     template<uint32_t... function,uint32_t... seen,uint32_t... which> struct Layout<See<function,seen,which>...> {
     private:
