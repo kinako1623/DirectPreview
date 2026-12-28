@@ -1,0 +1,46 @@
+part shapes : gpu
+hook FigureBuffer** drawFigure(Figure* shape, FigureBuffer** out, void* scene, UINT w, UINT h, const float* rgba, float line, BYTE rounded, UINT format) = 0x29bad0
+call ID2D1PathGeometry** makePath(Path* path, ID2D1PathGeometry** out, float x, float y, float w, float h) = 0x29ce30
+sure place drawnByLoader = 0x29b9cf
+sure check 0x29b930
+struct Figure
+    Path* path = 0x20 in 0x29bad0#1
+    UINT kind = 0x48 in 0x29bad0
+struct Path
+    float scale = 0x10 in 0x29bad0#2
+
+part texts : gpu
+hook void renderText(Text* text, FigureBuffer* out) = 0x1f7fd0
+hook void drawOutline(Canvas* canvas, ID2D1Geometry* shape, ID2D1Brush* fill, float x, float y, ID2D1Brush* line, float width, ID2D1StrokeStyle* style, const D2D1_MATRIX_3X2_F* transform) = 0x1ebe20
+hook bool colorGlyph(Text* text, float x, float y) = 0x1f9bf0
+hook void textImage(Text* text, float x, float y) = 0x1f9600
+sure hook void strikeLine(Text* text) = 0x1f7d80
+call void layOut(Text* text, Canvas* canvas) = 0x1f8100
+call Canvas* openCanvas(Canvas* canvas, FigureBuffer* on) = 0x1ebc40
+call IUnknown* fontFace(BYTE* font) = 0x1feee0
+slot HRESULT createPath(ID2D1Factory* factory, ID2D1PathGeometry** out) = 10
+data Drawing* drawingService = 0x5c2808
+place asksForPath = 0x1f8da6
+place whole = 0x1bbb07
+place split = 0x1bca06
+place byScript = 0x27a359
+check 0x1f8cd0, 0x29bad0
+struct Canvas;
+struct Text
+    BYTE font = 0x58 in 0x1f9bf0
+    void* ownFont = 0x118 in 0x1f8cd0
+    int length = 0x1bc in 0x1f7fd0
+    void* image = 0x3a0 in 0x1f9600#1
+    BYTE strike = 0x410 in 0x1f7d80
+struct Drawing
+    ID2D1Factory* factory = 0x158 in 0x29bad0 0x29ce30
+
+part patterns
+hook Regex* buildRegex(Regex* out, const wchar_t* pattern) = 0x13570
+check 0x134f0
+struct Regex;
+
+part tags : patterns
+hook uint64_t searchTag(const wchar_t* first, const wchar_t* stop, MatchResults* out, const Regex* regex, UINT flags, const wchar_t* before) = 0xbb670
+call void* alloc(size_t size) = 0x2eb4c4
+struct MatchResults;

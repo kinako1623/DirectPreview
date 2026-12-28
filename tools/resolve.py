@@ -19,6 +19,9 @@ A source NAME.hooks declares parts of a plugin, and all of their hooks but the b
     place afterLook = 0x28afac                           // code or data, as an address
     data double look = 0x4c6f98                          // a reference to it
     check 0x28b6f0, 0x2077e0                             // used without a name, so it only has to be there
+    constant double window from 0.016 to 0.001 = 0x4c6f98 // window.set(true) puts the second value there, of 8 bytes
+    slot HRESULT createPath(ID2D1Factory* factory, ID2D1PathGeometry** out) = 10 // of the table of an object that is
+                                                         // known only later. Call attach::createPath(factory) then
     struct Voice                                         // members until the next line that starts with another word
         uint64_t queued = 0x20 in 0x2077e0               // the functions that use it, or none if it is between two others
         IXAudio2SourceVoice* source = 0x70 in 0x2077e0#1 0x28c170
@@ -26,10 +29,20 @@ A source NAME.hooks declares parts of a plugin, and all of their hooks but the b
     struct Regex;                                        // written by hand
 
 sound::add(group,file) registers the hooks if the host has all that was declared, here and in the parts after the colon, and
-sound::added tells later whether it did. There is no other way to an address, so none can be missing from the check.
+sound::added tells later whether it did, unless the group threw or has been closed. There is no other way to an address, so none can be missing from the check.
+The hooks of a "lasting part" stay when Group::close() takes the others away, and so does the plugin.
+
+A part can hook and call the exports of libraries next to the host instead. Its functions are templates with the number of the
+library, so write template<int library> int scripts::loadString(...) and call original::loadString<library>():
+
+    part scripts in luaJIT.dll, lua.dll
+    hook int loadString(lua_State* L, const char* source) = luaL_loadstring
+    call void setTop(lua_State* L, int index) = lua_settop
+    struct lua_State;
 """
 import argparse
 import bisect
+import glob
 import os
 import re
 import struct
@@ -225,6 +238,8 @@ def decode(p, at, last):
     touched = ([(use[0], reg)] if modrm else []) + ([(use[1], base)] if kind < 2 else [])
     if kind == 2 and not (opmap == 1 and op == 0x1F):
         touched += [("r", r) for r in (base, index) if r < 16]
+    if opmap == 0 and (op == 0x99 or op == 0xF7 and reg & 7 > 3):  # cdq, mul, div and the like write rdx
+        touched.append(("w", 2))
     registers = tuple(sum({1 << r for u, r in touched if u in kinds}) for kinds in ("rx", "wx"))
     member = step or kind == 2 and base not in (0xFF, 4)
     return n - at, (h ^ h >> 16) & 0xFFFF, registers, call, relative, rip, member, disp, imm
@@ -339,9 +354,12 @@ ADDRESS = r"(0x[0-9a-f]+)"
 USES = r"((?:0x[0-9a-f]+(?:#\d+)?[\s,]*)+)"
 RULES = {kind: re.compile(rule) for kind, rule in {
     "include": r"#include (.+)",
-    "part": r"part (\w+)(?:\s*:\s*([\w\s,]+))?",
+    "part": r"(?:(lasting) )?part (\w+)(?:\s*:\s*([\w\s,]+)| in (.+))?",
     "hook": rf"(sure )?hook (.+?)\b(\w+)\((.*)\) = {ADDRESS}",
     "call": rf"(sure )?call (.+?)\b(\w+)\((.*)\) = {ADDRESS}",
+    "export": r"(hook|call) (.+?)\b(\w+)\((.*)\) = ([a-zA-Z_]\w*)",
+    "slot": r"(slot) (.+?)\b(\w+)\((.+)\) = (\d+)",
+    "constant": rf"(sure )?constant (.+?)\b(\w+) from (\S+) to (\S+) = {ADDRESS}",
     "place": rf"(sure )?place (\w+) = {ADDRESS}",
     "data": rf"(sure )?data (.+?)\b(\w+) = {ADDRESS}",
     "check": rf"(sure )?check ({ADDRESS}(?:[\s,]+0x[0-9a-f]+)*)",
@@ -360,12 +378,15 @@ def declared(path):
             continue
         kind, m = next(((k, m) for k, rule in RULES.items() if (m := rule.fullmatch(line))), (None, None))
         part = parts[-1] if parts else None
-        if not m or (not part and kind not in ("include", "part")) or (kind in ("seen", "member") and not (part.structs and part.structs[-1][1] is not None)):
+        if (not m or (not part and kind not in ("include", "part")) or (kind in ("seen", "member") and not (part.structs and part.structs[-1][1] is not None))
+                or (kind not in ("include", "part", "struct") and bool(part.libraries) != (kind == "export"))
+                or (kind == "part" and m[1] and m[4])):
             sys.exit(f"{path}:{number}: cannot read: {line}")
         if kind == "include":
             includes.append(line)
         elif kind == "part":
-            parts.append(SimpleNamespace(name=m[1], needs=re.findall(r"\w+", m[2] or ""), path=path, structs=[], items=[], asked=[], see=[]))
+            parts.append(SimpleNamespace(name=m[2], needs=re.findall(r"\w+", m[3] or ""), lasting=bool(m[1]), path=path, structs=[], items=[], asked=[], see=[],
+                                         libraries=re.findall(r"[^\s,]+", m[4] or "")))
         elif kind == "struct":
             part.structs.append((m[1], None if m[2] else [], []))
         elif kind in ("seen", "member"):
@@ -375,6 +396,8 @@ def declared(path):
             part.see += see
             if kind == "member":
                 part.structs[-1][1].append((m[1].strip(), m[2], int(at, 16)))
+        elif kind in ("export", "slot"):
+            part.items.append((m[1], m[2].strip(), *m.groups()[2:]))
         else:
             rvas = [int(v, 16) for v in re.findall(ADDRESS, m[2] if kind == "check" else m[m.lastindex])]
             part.asked += [(rva, bool(m[1])) for rva in rvas]
@@ -399,21 +422,46 @@ def header(path, includes, parts, files, table):
             out += [f"struct {name} {{", *([f"    using Members=Build::Layout<{','.join(f'avihook::See<{f:#x},{at:#x},{n}>' for f, at, n in see)}>;"] if see else []),
                     # Nothing can come before the start.
                     *(f"    {kind}& {member}() const {{return avihook::member<{kind}>(this,{f'Members::at<{at:#x}>()' if at else '0'});}}" for kind, member, at in members), "};"]
-        hooks = of("hook")
-        if hooks:
-            out += ["// The host calls these in place of its own. Write them.", *(f"{result} {name}({args});" for result, name, args, _ in hooks),
-                    "namespace original {", *(f"inline {result}(*{name})({args})=nullptr;" for result, name, args, _ in hooks), "}"]
+        hooks, slots, constants = of("hook"), of("slot"), of("constant")
+        each = "template<int library> " if part.libraries else ""
+        out += [f"// library: {n} is {file}" for n, file in enumerate(part.libraries)]
+        if hooks or slots:
+            out += ["// The host calls these in place of its own. Write them.", *(f"{each}{result} {name}({args});" for result, name, args, _ in hooks + slots),
+                    "namespace original {", *(f"{each}inline {result}(*{name})({args})=nullptr;" for result, name, args, _ in hooks + slots), "}"]
+        if part.libraries:
+            calls = of("call")
+            checks = [f'avihook::take(from,"{export}",{name}<library>)' for _, name, _, export in calls]
+            checks += [f'avihook::Group::fits(from,"{export}")' for *_, export in hooks]
+            out += [*(f"{each}inline {result}(*{name})({args})=nullptr;" for result, name, args, _ in calls),
+                    f"{each}bool hasAll(HMODULE from) {{", f"    return {(chr(10) + '        && ').join(checks)};", "}",
+                    "inline bool added=false;", f"{each}void add(avihook::Group& group,HMODULE from) {{", "    if(!from || !hasAll<library>(from)) return;",
+                    *(f'    group.add(from,"{export}",&{name}<library>,original::{name}<library>);' for _, name, _, export in hooks), "    added=true;", "}",
+                    "inline bool add(avihook::Group& group,const nsb::Image&) {",
+                    *(f'    add<{n}>(group,avihook::library(L"{file}"));' for n, file in enumerate(part.libraries)), "    return added;", "}", "}"]
+            continue
         out += [f"inline constexpr Build::Call<{rva:#x},{result}({args})> {name};" for result, name, args, rva in of("call")]
         out += [f"inline const uint8_t* {name}(){{return Build::at<{rva:#x}>();}}" for name, rva in of("place")]
         out += [f"inline {kind}& {name}(){{return avihook::member<{kind}>(Build::at<{rva:#x}>(),0);}}" for kind, name, rva in of("data")]
+        out += [f"inline avihook::Patch {name};" for _, name, *_ in constants]
         asked = {sure: ",".join(f"{rva:#x}" for rva in dict.fromkeys(r for r, s in part.asked if s == sure)) for sure in (False, True)}
         checks = [f"{n}::hasAll(file)" for n in part.needs]
         checks += [f"Build::ready(file,{{{names}}}{',avihook::Match::loose' * sure})" for sure, names in asked.items() if names]
+        checks += [f"avihook::member<{kind}>(Build::at<{rva:#x}>(),0)=={before}" for kind, _, before, _, rva in constants]
         checks += [f"{name}::Members::sound()" for name, _, see in part.structs if see]
         out += ["inline bool hasAll([[maybe_unused]] const nsb::Image& file) {", f"    return {(chr(10) + '        && ').join(checks) or 'true'};", "}",
-                "inline bool added=false;", "inline bool add([[maybe_unused]] avihook::Group& group,const nsb::Image& file) {",
+                "inline bool added=false;"]
+        if slots:
+            out += ["// Puts ours into the table of an object, which others of its kind share. Later calls change nothing.", "namespace attach {"]
+            for _, name, args, index in slots:
+                first = args.split(",")[0]
+                out += [f"inline avihook::Patch {name}Slot;",
+                        f"inline bool {name}({first}){{return added && {name}Slot.attach({first.split()[-1].strip('*&')},{index},&{part.name}::{name},original::{name});}}"]
+            out += ["}"]
+        out += ["inline bool add([[maybe_unused]] avihook::Group& group,const nsb::Image& file) {",
                 "    if(!hasAll(file)) return false;",
-                *(f"    group.add(Build::rva({rva:#x}),{name},original::{name});" for _, name, _, rva in hooks), "    return added=true;", "}", "}"]
+                *(f"    group.add(Build::rva({rva:#x}),{name},original::{name}{',true' * part.lasting});" for _, name, _, rva in hooks),
+                *(f"    group.add({name},avihook::member<{kind}>(Build::at<{rva:#x}>(),0),{kind}({before}),{kind}({after}));" for kind, name, before, after, rva in constants),
+                *(f"    group.add(attach::{name}Slot);" for _, name, *_ in slots), "    return added=true;", "}", "}"]
     return "\n".join(out) + "\n"
 
 
@@ -428,17 +476,26 @@ def main():
     parser.add_argument("--tolerant", action="store_true", help="let the plugin use functions that are only similar")
     parser.add_argument("--list", action="store_true", help="show the instructions that every See stands for")
     args = parser.parse_args()
-    args.sources = [p for p in args.sources if not p.name.endswith(".hooks.h")]  # written here
+    # The shells of Windows leave wildcards to the program. What is written here is not read.
+    args.sources = [Path(p) for s in args.sources for p in (sorted(glob.glob(str(s))) or [s]) if not str(p).endswith(".hooks.h")]
     exes = {p.parent.name: Exe(p) for p in sorted(args.versions.glob("*/" + args.host))}
     old = exes[args.reference]
     hooks = {p: declared(p) for p in args.sources if p.suffix == ".hooks"}
     parts = [part for _, of in hooks.values() for part in of]
     files = {part.name: part.path for part in parts}
+    for what, given in (("part", [part.name for part in parts]),
+                        ("hook at", [hex(item[-1]) for part in parts if not part.libraries for item in part.items if item[0] == "hook"])):
+        if twice := [name for name, n in Counter(given).items() if n > 1]:
+            sys.exit(f"declared twice: {what} {', '.join(twice)}")
     for part in parts:
         if unknown := [n for n in part.needs if n not in files]:
             sys.exit(f"{part.path}: {part.name} needs {', '.join(unknown)}, which no file declares")
-        if inside := [f"{item[2]} at {item[-1]:#x}" for item in part.items if item[0] == "hook" and old.owner(item[-1]) != item[-1]]:
-            sys.exit(f"{part.path}: not the start of a function: {', '.join(inside)}")
+        for kind, _, name, given, rva in (item for item in part.items if item[0] in ("hook", "call") and not part.libraries):
+            if old.owner(rva) != rva:  # a leaf function is not in the table, so nothing owns it
+                if kind == "hook" or old.owner(rva) is not None:
+                    sys.exit(f"{part.path}: not the start of a function: {name} at {rva:#x}")
+            elif (takes := inputs([d for _, d in decoded(old, rva)]).bit_length()) > len(re.findall("[^,]+", re.sub("<[^<>]*>", "", given))):
+                sys.exit(f"{part.path}: {name} at {rva:#x} takes {takes} arguments or more")
     text = "".join(p.read_text(encoding="utf-8") for p in args.sources if p not in hooks)
     declarations = {rva for part in parts for rva, _ in part.asked}
     wanted = sorted({int(v, 16) for v in re.findall(r"\b0x[0-9a-f]{5,6}\b", text)} | declarations)
@@ -454,6 +511,10 @@ def main():
     def users(rva):
         """Functions with an operand that may lead to rva."""
         return [f for f in dict.fromkeys(old.owner(first + int(at)) for at in np.nonzero(targets == rva)[0]) if f is not None]
+
+    for name, rva in ((item[2], item[-1]) for part in parts for item in part.items if item[0] == "constant"):
+        if len(readers := users(rva)) > 1:  # the linker keeps one of all equal constants
+            print(f"warning: {name} is a constant of {' '.join(map(hex, readers))}, and changes for all of them")
 
     def add(start, linked=True):
         """Register a function by its body, or if others share that body by the operand that calls it."""

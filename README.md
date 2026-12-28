@@ -129,11 +129,11 @@ Visual Studio の C++ ビルドツールと Windows SDK を用意し、`build.cm
 
 | フォルダ | 内容 |
 | --- | --- |
-| src | 設定ウィンドウ、描画・解析関連のコンポーネント |
-| src/hooks | 本体関数のフック処理（図形・文字・動画・画像コピーなどの機能別） |
-| src/shaders | HLSL シェーダー |
+| src/app | 起動・終了、設定ウィンドウ |
+| src/features | 機能別の処理（display: 表示・音声、drawing: 図形・文字、pictures: 画像・動画・シーン、meshes: 頂点・モデル、scripts: スクリプト） |
+| src/host | 本体の関数と構造体の宣言 |
+| src/core | 本体に依存しない計算と HLSL シェーダー |
 | src/avihook | 本体関数の検索・書き換え処理（AviHook から取り込み） |
-| src/scene | シーンの入れ子処理（NestedSceneBoost から取り込み） |
 | tests | `build.cmd` から実行されるテスト |
 | tools | ビルド環境の読み込み、新バージョン対応用ツール |
 | third_party | AviUtl2 Plugin SDK / MinHook |

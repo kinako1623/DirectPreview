@@ -131,6 +131,7 @@ inline Instruction decode(const uint8_t* p,size_t left) {
     };
     if(modrm) touch(first,reg);
     if(kind<2) touch(second,base);
+    if(map==0 && (op==0x99 || (op==0xF7 && (reg&7)>3))) i.writes|=1u<<2; // cdq, mul, div and the like write rdx
     if(kind==2 && !(map==1 && op==0x1F)) {
         if(base<16) touch('r',base);
         if(index<16) touch('r',index);

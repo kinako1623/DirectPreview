@@ -4,11 +4,21 @@
 #include "tags.h"
 #include "models.h"
 #include "visibility.h"
-#include "scripts.h"
 #include "shaders.h"
 #include <d3dcompiler.h>
 #pragma comment(lib,"d3dcompiler")
-#include "host.h"
+// These are above core, so they are named by their folders. Each build in turn takes the place of the running host, so that the parts can be asked whether they find what they declare.
+alignas(4096) static BYTE running[16<<20];
+#define GetModuleHandleW(name) reinterpret_cast<HMODULE>(running)
+#include "../src/host/host.h"
+#undef GetModuleHandleW
+#include "../src/app/bench.hooks.h"
+#include "../src/features/display/display.hooks.h"
+#include "../src/features/drawing/drawing.hooks.h"
+#include "../src/features/meshes/meshes.hooks.h"
+#include "../src/features/pictures/pictures.hooks.h"
+#include "../src/features/pictures/scene.hooks.h"
+#include "../src/features/scripts/script_cache.h"
 #include <filesystem>
 #include <dwrite.h>
 #include <random>
@@ -843,6 +853,13 @@ void testBuilds(){
             continue;
         }
         supported++;
+        assert(image->size()<=sizeof running);
+        memcpy(running,image->at(0),image->size());
+        const std::pair<const char*,bool(*)(const nsb::Image&)> parts[]{{"display",display::hasAll},{"player",player::hasAll},{"measure",measure::hasAll},
+            {"shapes",shapes::hasAll},{"texts",texts::hasAll},{"patterns",patterns::hasAll},{"tags",tags::hasAll},{"blending",blending::hasAll},
+            {"buffers",buffers::hasAll},{"sizes",sizes::hasAll},{"lending",lending::hasAll},{"shaders",shaders::hasAll},{"movies",movies::hasAll},
+            {"reads",reads::hasAll},{"blocks",blocks::hasAll},{"stills",stills::hasAll},{"vertices",vertices::hasAll},{"models",models::hasAll},{"scene",scene::hasAll}};
+        for(const auto& [name,all]:parts)if(!all(*image)){printf("FAIL: %s does not work with %s\n",name,version.c_str());exit(1);}
         const bool grown=version>="2.1.24";
         assert((Build::match(0x1b9570)==Match::loose)==grown && Movie::sound() && Movie::at<0xc0>()==(grown?0xd0u:0xc0u));
         assert(Player::sound() && Player::at<0x4c8>()==0x4c8);
@@ -884,18 +901,18 @@ void testBuilds(){
     assert(!supported || right>lost*3);
 }
 // A script kept in parsed form has to do what a freshly parsed one does.
-void testScripts(){
-    using preview::lua_State;
-    using Kept=preview::Scripts<0>;
-    const auto m=LoadLibraryW(L"..\\PreviewTrial\\luaJIT.dll");
-    if(!m){puts("SKIP: no luaJIT.dll in PreviewTrial");return;}
+template<int library>void testScripts(const wchar_t* file){
+    using scripts::lua_State;
+    using Kept=scripts::Scripts<library>;
+    const auto m=LoadLibraryW((L"..\\PreviewTrial\\"+std::wstring(file)).c_str());
+    if(!m){printf("SKIP: no %ls in PreviewTrial\n",file);return;}
     const auto f=[&]<class T>(T*& to,const char* name){to=reinterpret_cast<T*>(GetProcAddress(m,name));assert(to);};
     lua_State*(*open)();void(*libs)(lua_State*);int(*pcall)(lua_State*,int,int,int);const char*(*str)(lua_State*,int,size_t*);void(*top)(lua_State*,int);void(*close)(lua_State*);
-    f(open,"luaL_newstate");f(libs,"luaL_openlibs");f(pcall,"lua_pcall");f(str,"lua_tolstring");f(top,"lua_settop");f(close,"lua_close");f(Kept::loadOriginal,"luaL_loadstring");
-    assert(Kept::lua.open(m));
+    f(open,"luaL_newstate");f(libs,"luaL_openlibs");f(pcall,"lua_pcall");f(str,"lua_tolstring");f(top,"lua_settop");f(close,"lua_close");f(scripts::original::loadString<library>,"luaL_loadstring");
+    assert(scripts::hasAll<library>(m));
     const auto run=[&](lua_State* L,const std::string& s,bool keep){
         top(L,0);
-        std::string out=(keep?Kept::get(L,s.c_str()):Kept::loadOriginal(L,s.c_str()))?"parse ":pcall(L,0,1,0)?"run ":"ok ";
+        std::string out=(keep?Kept::get(L,s.c_str()):scripts::original::loadString<library>(L,s.c_str()))?"parse ":pcall(L,0,1,0)?"run ":"ok ";
         const auto r=str(L,-1,nullptr);
         return out+(r?r:"nil");
     };
@@ -928,7 +945,7 @@ void testScripts(){
     Kept::forget(L);close(L);
     for(int i=0;i<600;i++)for(int j=0;j<2;j++){const auto s="local a=1.5;return a+"+std::to_string(i);assert(run(R,s,true)==run(R,s,false));} // more than are kept
     Kept::forget(R);close(R);
-    puts("PASS: scripts run from their parsed form with the settings of each time");
+    printf("PASS: scripts run from their parsed form with the settings of each time in %ls\n",file);
 }
 // The benchmark's own instruments: they must see every command, leave the context as it was and follow the GPU.
 void testTrace(ID3D11Device* dev){
@@ -1013,18 +1030,44 @@ void testShowTime(){
     }
     puts("PASS: pictures are looked for in time, and sound that starts anew leaves the clock alone");
 }
+// The queue and the window go by their destructors, on the thread of the window and on the one that hears of the end.
+void testTeardown(ID3D11Device* dev){
+    const auto parent=CreateWindowExW(0,L"STATIC",L"",WS_OVERLAPPEDWINDOW,0,0,400,300,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+    const D3D11_TEXTURE2D_DESC d{320,240,1,1,DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_SHADER_RESOURCE};
+    ComPtr<ID3D11Texture2D> picture;
+    assert(SUCCEEDED(dev->CreateTexture2D(&d,nullptr,&picture)));
+    for(const bool elsewhere:{false,true}){
+        struct Playback { Queue queue; Screen screen; }; // in the order of display::Playback
+        std::optional<Playback> play{std::in_place};
+        int key{};
+        assert(play->queue.init(dev,320,240) && sent(play->queue,play->queue.claim(),&key,picture.Get()));
+        assert(play->screen.draw(play->queue,*play->queue.find(&key),parent,{0,0,320,240},{0,0,320,240}));
+        const auto child=play->screen.child;
+        ComPtr<ID3D11Device> own=play->queue.dst;
+        const auto end=[&]{play.emplace();};
+        if(elsewhere)std::thread(end).join();else end();
+        assert(!play->screen.child && !play->queue.dst && !!IsWindow(child)==elsewhere); // else with the next message
+        for(MSG m;PeekMessageW(&m,nullptr,0,0,PM_REMOVE);)DispatchMessageW(&m);
+        assert(!IsWindow(child));
+        const auto device=own.Detach();
+        assert(!device->Release()); // nothing holds on to the window's back buffer
+    }
+    DestroyWindow(parent);
+    puts("PASS: the end of a playback takes its window and its device with it");
+}
 int main(){
     testShowTime();
     testBuilds();
     testTags();
     testOutlines();
     testLanding();
-    testScripts();
+    testScripts<0>(L"luaJIT.dll");testScripts<1>(L"lua.dll");
     testRoom();
     testShaders();
     ComPtr<ID3D11Device> dev;
     assert(SUCCEEDED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,0,nullptr,0,D3D11_SDK_VERSION,&dev,nullptr,nullptr)));
     testQueue(dev.Get());
+    testTeardown(dev.Get());
     testResize(dev.Get());
     testTextures(dev.Get());
     testTrace(dev.Get());

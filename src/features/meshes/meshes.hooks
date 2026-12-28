@@ -1,0 +1,16 @@
+part vertices : gpu
+sure hook void sendPositions(Vertices* v) = 0x206920
+sure hook void sendNormals(Vertices* v) = 0x139c70
+struct Vertices
+    ID3D11Buffer* buffer = 0x0
+    UINT count = 0x8 in 0x206920
+    UINT stride = 0xc
+    const void* data = 0x18 in 0x206920
+
+part models : gpu, contexts
+sure hook void getModel(void* cache, std::shared_ptr<void>* out, void* key, void* loader) = 0x24c60
+sure hook void drawModel(const void* model, void* context) = 0x1e7090
+sure hook void output(Context* context, void* target, void* picture) = 0x294300
+sure place drawsModel = 0x1624d9
+sure place drawCode = 0x1e7090
+sure check 0x1623a0

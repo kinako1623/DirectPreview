@@ -1,9 +1,0 @@
-part patterns
-hook Regex* buildRegex(Regex* out, const wchar_t* pattern) = 0x13570
-check 0x134f0
-struct Regex;
-
-part tags : patterns
-hook uint64_t searchTag(const wchar_t* first, const wchar_t* stop, MatchResults* out, const Regex* regex, UINT flags, const wchar_t* before) = 0xbb670
-call void* alloc(size_t size) = 0x2eb4c4
-struct MatchResults;

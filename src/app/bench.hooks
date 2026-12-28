@@ -1,0 +1,7 @@
+part measure : gpu
+sure hook void renderTask(VideoTask* task) = 0x29a590
+sure place videoTasks = 0x4beb10
+sure place playerTask = 0x4be298
+struct VideoTask;
+struct Worker
+    int first = 0x220 in 0x29a590

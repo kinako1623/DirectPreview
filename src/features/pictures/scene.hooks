@@ -1,0 +1,13 @@
+// The picture of a nested scene stays on the GPU on its way into the host's cache and out of it again.
+#include <memory>
+lasting part scene : gpu, pictures, memories, targets
+hook FigureBuffer* makeTexture(FigureBuffer* out, const Picture* picture, const void* colors) = 0x1f4910
+hook FileImage* imageFile(FileImage* out, const wchar_t* file) = 0x24d510
+hook FileImage* videoFile(FileImage* out, const wchar_t* file, int track, int frame) = 0x24d730
+hook FileImage* videoFileAt(FileImage* out, const wchar_t* file, int track, double time) = 0x24d910
+sure hook uint64_t drawn(Drawn* self) = 0x29a080 // only the table of its std::function leads here
+sure check 0x295eb0 // moves a std::shared_ptr into Drawn, so its count tells whether anybody else has the target
+struct FileImage; // CACHE_FILE_IMAGE of cache2.h
+struct Drawn // a std::function that is called once a scene has been drawn
+    void*** then = 0x40 in 0x29a080 // the std::function that takes the picture
+    std::shared_ptr<Target> target = 0x48 in 0x29a080 0x295eb0#2

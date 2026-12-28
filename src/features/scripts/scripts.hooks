@@ -1,0 +1,17 @@
+part scripts in luaJIT.dll, lua.dll
+hook int loadString(lua_State* L, const char* source) = luaL_loadstring
+hook void closeState(lua_State* L) = lua_close
+call int load(lua_State* L, const char* code, size_t size, const char* name) = luaL_loadbuffer
+call int ref(lua_State* L, int table) = luaL_ref
+call void unref(lua_State* L, int table, int number) = luaL_unref
+call void rawgeti(lua_State* L, int table, int number) = lua_rawgeti
+call void rawset(lua_State* L, int table) = lua_rawset
+call void pushvalue(lua_State* L, int at) = lua_pushvalue
+call void pushstring(lua_State* L, const char* text) = lua_pushstring
+call void pushnumber(lua_State* L, double number) = lua_pushnumber
+call void pushcclosure(lua_State* L, int(*function)(lua_State*), int values) = lua_pushcclosure
+call int setfenv(lua_State* L, int at) = lua_setfenv
+call void settop(lua_State* L, int at) = lua_settop
+call int checkstack(lua_State* L, int room) = lua_checkstack
+call const void* topointer(lua_State* L, int at) = lua_topointer
+struct lua_State;
