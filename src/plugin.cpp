@@ -2,7 +2,7 @@
 #include "log.h"
 EXTERN_C __declspec(dllexport) DWORD RequiredVersion(){return 2012100;}
 EXTERN_C __declspec(dllexport) COMMON_PLUGIN_TABLE* GetCommonPluginTable(){
-    static COMMON_PLUGIN_TABLE info{L"PreviewDirect",L"PreviewDirect " PREVIEW_VERSION L" プレビュー再生と入れ子シーンの高速化"};
+    static COMMON_PLUGIN_TABLE info{L"PreviewDirect",L"PreviewDirect " PREVIEW_VERSION L" プレビュー再生の高速化"};
     return &info;
 }
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* handle){nsb::logger=handle;}
