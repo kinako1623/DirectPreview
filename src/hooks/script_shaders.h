@@ -60,4 +60,6 @@ ID3D11ShaderResourceView* sourceView(ShaderBuffer* self,void* x,void* y,double d
     if(!made->resource())makeView(made,nullptr,nullptr,nullptr);
     return made->resource();
 }
+Setting settings[]{{IDC_SOURCES,L"ShaderSources",{{"sources",&tradeSources}},[]{return added;}}};
+const Feature feature{.add=add,.settings=settings};
 }

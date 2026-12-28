@@ -21,11 +21,3 @@ struct Shown
     Picture picture = 0x28 in 0x830e0
 struct ColorService
     BYTE shader = 0xb0 in 0x1f0da0
-
-part measure // benchmark only
-sure hook void renderTask(VideoTask* task) = 0x29a590
-sure place videoTasks = 0x4beb10
-sure place playerTask = 0x4be298
-struct VideoTask;
-struct Worker
-    int first = 0x220 in 0x29a590

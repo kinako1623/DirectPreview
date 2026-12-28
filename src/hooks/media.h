@@ -41,6 +41,9 @@ uint64_t preloadMovie(Movie* movie,Context* context,uint64_t c,uint64_t d){
     memcpy(&context->section(),section,sizeof section);
     return result;
 }
+Setting settings[]{{IDC_AHEAD,L"ReadAhead",{{"ahead",&readAhead}},[]{return added;}}};
+void turn(bool playing,bool){if(!playing){std::lock_guard hold(asked.lock);asked.shown.clear();}}
+const Feature feature{.add=add,.settings=settings,.turn=turn};
 }
 namespace reads {
 // An input plugin writes every picture of every movie into one buffer, and the host copies it from there to memory of
@@ -83,6 +86,8 @@ void convertPicture(Picture* picture,BITMAPINFOHEADER* header,void* data){
     struct { void* picture; void* counts; } shared{picture,reinterpret_cast<BYTE*>(picture)-0x10};
     lastRead.picture=reinterpret_cast<const std::shared_ptr<void>&>(shared);
 }
+Setting settings[]{{IDC_READS,L"MovieReads",{{"reads",&tradeReads}},[]{return added;}}};
+const Feature feature{.add=add,.settings=settings,.closed=[]{std::lock_guard hold(lastRead.lock);lastRead.picture.reset();}};
 }
 namespace blocks {
 // Every decoded picture gets memory of its own. Blocks this big come straight from Windows, which has to
@@ -123,6 +128,9 @@ void alignedFree(void* p){
     }
     original::alignedFree(p);
 }
+Setting settings[]{{IDC_BLOCKS,L"ReuseMemory",{{"blocks",&reuseBlocks}},[]{return added;}}};
+void turn(bool playing,bool){if(!playing){std::lock_guard hold(spares.lock);spares.clear();}}
+const Feature feature{.add=add,.settings=settings,.turn=turn};
 }
 namespace stills {
 // The host stops keeping still pictures on the GPU once a frame uses 256 MB of them, but it counts a picture
@@ -137,4 +145,6 @@ void loadStill(Stills* cache,void* out,const std::wstring* path,double d){
     if(cache->used()<=before)return;
     if(!seen.insert(*path).second)cache->used()=before;
 }
+Setting settings[]{{IDC_STILLS,L"CountStills",{{"stills",&countOnce}},[]{return added;}}};
+const Feature feature{.add=add,.settings=settings};
 }

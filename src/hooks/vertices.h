@@ -32,4 +32,6 @@ bool sendVertices(Vertices* v,UINT stride){
 }
 void sendPositions(Vertices* v){if(!sendVertices(v,0x1c))original::sendPositions(v);}
 void sendNormals(Vertices* v){if(!sendVertices(v,0x28))original::sendNormals(v);}
+Setting settings[]{{IDC_VERTICES,L"Vertices",{{"vertices",&freshVertices}},[]{return added;}}};
+const Feature feature{.add=add,.settings=settings};
 }

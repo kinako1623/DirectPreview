@@ -64,29 +64,3 @@ inline bool add([[maybe_unused]] avihook::Group& group,const nsb::Image& file) {
     return added=true;
 }
 }
-namespace measure {
-using Build=avihook::Build<Known>;
-struct VideoTask;
-struct Worker;
-struct Worker {
-    using Members=Build::Layout<avihook::See<0x29a590,0x220,0>>;
-    int& first() const {return avihook::member<int>(this,Members::at<0x220>());}
-};
-// The host calls these in place of its own. Write them.
-void renderTask(VideoTask* task);
-namespace original {
-inline void(*renderTask)(VideoTask* task)=nullptr;
-}
-inline const uint8_t* videoTasks(){return Build::at<0x4beb10>();}
-inline const uint8_t* playerTask(){return Build::at<0x4be298>();}
-inline bool hasAll([[maybe_unused]] const nsb::Image& file) {
-    return Build::ready(file,{0x29a590,0x4beb10,0x4be298},avihook::Match::loose)
-        && Worker::Members::sound();
-}
-inline bool added=false;
-inline bool add([[maybe_unused]] avihook::Group& group,const nsb::Image& file) {
-    if(!hasAll(file)) return false;
-    group.add(Build::rva(0x29a590),renderTask,original::renderTask);
-    return added=true;
-}
-}

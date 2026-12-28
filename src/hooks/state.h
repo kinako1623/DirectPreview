@@ -8,6 +8,7 @@
 #include "scripts.h"
 #include "shaders.h"
 #include "host.h"
+#include "feature.h"
 #include "state.hooks.h"
 #include "playback.hooks.h"
 #include "plugin2.h"
@@ -112,8 +113,13 @@ struct Counts {
 Counts stats,previous;
 std::atomic<bool> watching{};
 double frameMs=0;
-fs::path csv;
+fs::path csv; // empty without PreviewBench.flag
 EDIT_HANDLE* editor{};
+fs::path hostFile(){
+    wchar_t file[32768]{};
+    const auto n=GetModuleFileNameW(nullptr,file,32768);
+    return n && n<32768?file:L"";
+}
 constexpr size_t bufferSize=0x88; // of a FigureBuffer
 FigureBuffer* newBuffer(UINT w,UINT h,UINT format){
     constexpr size_t room=bufferSize+0x100; // it may have grown

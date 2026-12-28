@@ -1,40 +1,5 @@
 #pragma once
-#include "state.h"
-namespace {
-double tscHz=0;
-uint64_t threadCycles(){
-    ULONG64 c{};
-    QueryThreadCycleTime(GetCurrentThread(),&c);
-    return c;
-}
-}
-namespace measure {
-// Benchmark only: cycles the render thread spent computing versus the task's wall time.
-// The gap is waiting, mostly for the GPU or for room in the playback buffer.
-struct VideoTask {
-    void* table;
-    Worker* worker;
-    int kind,scene,number;
-    unsigned char reserved[60];
-    void** callback; // only the standard player's task has this one
-};
-static_assert(offsetof(VideoTask,callback)==0x58);
-void renderTask(VideoTask* task){
-    if(!watching || !direct || task->kind!=3 || task->number<0 ||
-       task->table!=videoTasks() || !task->callback || *task->callback!=playerTask() ||
-       task->number<task->worker->first())
-        return original::renderTask(task);
-    const auto start=Clock::now();
-    const auto c0=threadCycles();
-    original::renderTask(task);
-    const auto cycles=threadCycles()-c0;
-    std::lock_guard lock(gate);
-    ++stats.tasks;
-    stats.renderThread=GetCurrentThreadId();
-    stats.taskCycles+=cycles;
-    stats.taskMs+=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
-}
-}
+#include "bench.h"
 namespace display {
 Picture& shownPicture(void* image){return static_cast<Shown*>(image)->picture();}
 bool matchesPicture(void* image,UINT w,UINT h){
@@ -179,7 +144,7 @@ int frameNumber(const void* image){int n;memcpy(&n,static_cast<const BYTE*>(imag
 uintptr_t readFrame(void* out,Target* src) {
     if(_ReturnAddress()!=readForPlayback() || !src)return original::readFrame(out,src);
     auto start=Clock::now();
-    const auto c0=threadCycles();
+    const auto c0=measure::threadCycles();
     const int number=preview::timeline.on?frameNumber(out):-1;
     preview::timeline.add("read_begin",number);
     preview::commands.frame();
@@ -211,7 +176,7 @@ uintptr_t readFrame(void* out,Target* src) {
     }
 #endif
     double cost=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
-    const auto cycles=threadCycles()-c0;
+    const auto cycles=measure::threadCycles()-c0;
     std::lock_guard lock(gate);
     stats.readCycles+=cycles;
     if(!stats.requests){
@@ -286,4 +251,16 @@ uintptr_t displayFrame(Panel* target,Shown* image) {
     }
     return ret;
 }
+Setting settings[]{
+    {IDC_DIRECT,L"Direct3D",{{"direct",&direct}},[]{return added;}},
+    {IDC_PACE,L"Pace",{{"pace",&pace}},[]{return added;},IDC_DIRECT},
+};
+void turn(bool playing,bool){
+    if(playing)return;
+    if(stats.requests)previous=stats;
+    gpuClock.reset();
+    screen.close();color.reset();queue.finish();ready=failed=layoutKnown=preload=false;failure=sendFailures=drawFailures=0;stats={};
+}
+void closed(){if(!hooks){gpuClock.reset();screen.close();color.reset();queue={};}}
+const Feature feature{.add=add,.settings=settings,.turn=turn,.closed=closed};
 }

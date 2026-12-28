@@ -21,7 +21,6 @@ bool setPollWindow(double from,double to){
     return true;
 }
 void setWait(bool on){
-    yieldWait=on;
     if(!added)return;
     if(on)setPollWindow(usualWindow,shortWindow);
     else setPollWindow(shortWindow,usualWindow);

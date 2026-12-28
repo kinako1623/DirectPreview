@@ -40,4 +40,14 @@ void output(Context* context,void* target,void* picture){
     original::output(context,target,picture);
     whole.swap(shape);
 }
+bool install(avihook::Group& group,const nsb::Image& disk){
+    DWORD64 base{};
+    if(const auto f=RtlLookupFunctionEntry(DWORD64(drawCode()),&base,nullptr)){
+        const auto size=f->EndAddress-f->BeginAddress;
+        materialSize=size==1697?0x60:size==2577?0x68:0;
+    }
+    return materialSize && add(group,disk);
+}
+Setting settings[]{{IDC_MODELS,L"Models",{{"models",&keepModels}},[]{return added && modelsRight;}}};
+const Feature feature{.add=install,.settings=settings,.turn=[](bool playing,bool){if(!playing)files.clear(false);},.closed=[]{files.clear(true);}};
 }

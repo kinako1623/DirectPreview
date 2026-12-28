@@ -1,7 +1,7 @@
 #pragma once
 #include "copies.h"
 namespace buffers {
-std::atomic<bool> keepRoom{true},roomy{false}; // roomy: while the host plays or saves
+std::atomic<bool> keepViews{true},keepRoom{true},roomy{false}; // roomy: while the host plays or saves
 uint64_t releaseTexture(Held* at,void* b,double c,double d){
     if(!at->texture())return original::releaseTexture(at,b,c,d);
     if(shares.leave(at->texture()))return std::exchange(at->texture(),nullptr)->Release();
@@ -53,8 +53,19 @@ void accessView(FigureBuffer* b,void* x,void* y,void* z){
 }
 void* getSurface(void* out,FigureBuffer* b,double d){ownCopy(b);return original::getSurface(out,b,d);}
 void copyRegion(FigureBuffer* to,FigureBuffer* from,int x,int y,int w,int h){ownCopy(to);original::copyRegion(to,from,x,y,w,h);}
-// Just before a filter plugin gets its picture
+// Just before a filter plugin gets its picture.
 void describeInput(void* effect,void* context,void* a,void* b,FigureBuffer* picture){ownCopy(picture);original::describeInput(effect,context,a,b,picture);}
 FigureBuffer* sourcePicture(void* name,uint64_t a,uint64_t b){const auto p=original::sourcePicture(name,a,b);ownCopy(p);return p;}
 FigureBuffer* resultPicture(void* name,uint64_t a,uint64_t b){const auto p=original::resultPicture(name,a,b);ownCopy(p);return p;}
+Setting settings[]{
+    {IDC_VIEWS,L"ReuseViews",{{"views",&keepViews}},[]{return added;}},
+    {IDC_ROOM,L"TextureCache",{{"room",&keepRoom}},[]{return added;}},
+};
+void turn(bool playing,bool editing){
+    preview::views.on=playing && keepViews && added;
+    roomy=keepRoom && added && !editing;
+    if(!roomy)usualRoom();
+    if(!playing)preview::views.clear();
+}
+const Feature feature{.add=add,.settings=settings,.enabled=[]{preview::commands.asker=&cloning;},.turn=turn};
 }

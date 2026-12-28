@@ -1,7 +1,25 @@
 #pragma once
-#include "play_state.h"
+#include "shapes.h"
+#include "texts.h"
+#include "control_codes.h"
+#include "media.h"
+#include "model_files.h"
+#include "copies.h"
+#include "script_shaders.h"
+#include "script_reuse.h"
+#include "texture_store.h"
+#include "vertices.h"
+#include "sound.h"
+#include "playback.h"
 #include "log.h"
 namespace {
+// The benchmark comes first: it switches the others before a playback, and writes down their counts before they clear them.
+std::span<const Feature* const> features(){
+    static constexpr const Feature* all[]{&measure::feature,&display::feature,&shapes::feature,&texts::feature,&patterns::feature,&tags::feature,
+        &movies::feature,&reads::feature,&blocks::feature,&stills::feature,&models::feature,&drawing::feature,&buffers::feature,&sizes::feature,
+        &lending::feature,&shaders::feature,&vertices::feature,&player::feature,&scripts::feature};
+    return all;
+}
 void markGuesses(bool running);
 // Tells what an update of AviUtl2 has changed, for a report from somebody whose version we have not seen.
 void logChanges(){
@@ -18,59 +36,34 @@ void logChanges(){
 }
 bool noGuesses=false; // leave out functions that are only similar to the known ones
 bool install() try {
-    wchar_t file[32768]{};
-    auto n=GetModuleFileNameW(nullptr,file,32768);
-    if(!n || n>=32768)return false;
-    auto disk=nsb::Image::fromFile(file);
+    const auto disk=nsb::Image::fromFile(hostFile().c_str());
     if(!disk)return false;
     host::Build::find(*disk,noGuesses);
     logChanges();
     markGuesses(true);
-    patterns::rdata=nsb::Image::fromModule(GetModuleHandleW(nullptr))->section(".rdata");
-    auto folder=fs::path(file).parent_path();
-    if(fs::is_regular_file(folder/L"PreviewBench.flag")){
-        csv=folder/L"bench.csv";
-        // Thread cycle counts tick at the TSC rate; calibrate it once against the performance counter.
-        LARGE_INTEGER f{},a{},b{};
-        QueryPerformanceFrequency(&f);QueryPerformanceCounter(&a);
-        auto r0=__rdtsc();
-        Sleep(50);
-        auto r1=__rdtsc();
-        QueryPerformanceCounter(&b);
-        tscHz=double(r1-r0)*f.QuadPart/double(b.QuadPart-a.QuadPart);
-    }
-    auto g=std::make_unique<avihook::Group>();
     // Each part is left out if the host has changed in a place that it uses or another plugin has patched it there. The
     // others go on without it.
-    display::add(*g,*disk);
-    if(!csv.empty())measure::add(*g,*disk);
-    shapes::add(*g,*disk);
-    texts::add(*g,*disk);
-    patterns::add(*g,*disk);
-    tags::add(*g,*disk);
-    movies::add(*g,*disk);
-    reads::add(*g,*disk);
-    blocks::add(*g,*disk);
-    stills::add(*g,*disk);
-    DWORD64 base{};
-    if(const auto f=RtlLookupFunctionEntry(DWORD64(models::drawCode()),&base,nullptr)){
-        const auto size=f->EndAddress-f->BeginAddress;
-        models::materialSize=size==1697?0x60:size==2577?0x68:0;
-    }
-    if(models::materialSize)models::add(*g,*disk);
-    drawing::add(*g,*disk);
-    buffers::add(*g,*disk);
-    sizes::add(*g,*disk);
-    lending::add(*g,*disk);
-    shaders::add(*g,*disk);
-    vertices::add(*g,*disk);
-    if(player::hasAll(*disk) && (player::lookTimer=player::fineTimer()))player::add(*g,*disk);
+    auto g=std::make_unique<avihook::Group>();
+    for(const auto part:features())if(part->add)part->add(*g,*disk);
     if(!g->empty())g->enable();
     hooks=g.release();
-    if(sizes::added)nsb::sharing={buffers::shareScene,[](ID3D11Texture2D* t){return buffers::shares.leave(t);}};
-    // The host loads these later from the same place.
-    scriptsReady=scriptsJit::install(LoadLibraryW((folder/L"luaJIT.dll").c_str()));
-    scriptsReady|=scriptsLua::install(LoadLibraryW((folder/L"lua.dll").c_str()));
+    for(const auto part:features())if(part->enabled)part->enabled();
     return true;
 } catch(...){return false;}
+void onState(void*) {
+    const auto state=editor->get_edit_state();
+    const bool playing=state==EDIT_HANDLE::EDIT_STATE_PLAY;
+    EDIT_INFO info{};
+    if(playing && !csv.empty())editor->get_edit_info(&info,sizeof info);
+    std::scoped_lock lock(gate,figureGate);
+    if(playing)frameMs=info.rate>0?1000.*info.scale/info.rate:0;
+    else watching=false;
+    for(const auto part:features())if(part->turn)part->turn(playing,state==EDIT_HANDLE::EDIT_STATE_EDIT);
+    if(playing)watching=true;
+}
+void uninstall(){
+    for(const auto part:features())if(part->closing)part->closing();
+    if(hooks && hooks->close()){delete hooks;hooks=nullptr;}
+    for(const auto part:features())if(part->closed)part->closed();
+}
 }

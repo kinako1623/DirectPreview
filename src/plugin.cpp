@@ -17,11 +17,6 @@ EXTERN_C __declspec(dllexport) void RegisterPlugin(HOST_APP_TABLE* host){
 }
 EXTERN_C __declspec(dllexport) void UninitializePlugin(){
     markGuesses(false);
-    if(player::added)player::setPollWindow(player::shortWindow,player::usualWindow);
     if(nestedOff.empty())nsb::logFallbacks();
-    scriptsJit::remove();scriptsLua::remove();
-    if(hooks && hooks->close()){delete hooks;hooks=nullptr;}
-    models::files.clear(true);
-    {std::lock_guard hold(reads::lastRead.lock);reads::lastRead.picture.reset();}
-    if(!hooks){display::gpuClock.reset();screen.close();display::color.reset();queue={};painter={};textPainter={};}
+    uninstall();
 }

@@ -123,4 +123,6 @@ void strikeLine(Text* text){
     if(textPass && text->strike())textPass->open();
     original::strikeLine(text);
 }
+Setting settings[]{{IDC_TEXTS,L"Texts",{{"texts",&gpuTexts},{"outlines",&directOutlines}},[]{return added;},IDC_DIRECT}};
+const Feature feature{.add=add,.settings=settings,.turn=[](bool playing,bool){if(!playing)textPainter={};},.closed=[]{if(!hooks)textPainter={};}};
 }

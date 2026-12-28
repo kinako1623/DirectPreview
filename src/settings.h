@@ -1,6 +1,6 @@
 #pragma once
 #define IDD_SETTINGS 101
-// The checkboxes, in the order of the table in plugin.cpp.
+// The checkboxes. The strings with the same numbers in settings.rc explain them.
 #define IDC_DIRECT 1001
 #define IDC_FIGURES 1002
 #define IDC_STROKES 1003

@@ -18,8 +18,9 @@ void startNested(){
     if(!step.empty())nestedOff=L"この AviUtl2 では使えません 検査に失敗した項目: "+step;
 }
 void enableChecks(HWND w){
-    for(const auto& o:options) // a parent comes before what depends on it
-        EnableWindow(GetDlgItem(w,o.id),usable(o) && (!o.parent || (IsDlgButtonChecked(w,o.parent) && IsWindowEnabled(GetDlgItem(w,o.parent)))));
+    eachSetting([&](auto& s){ // a parent comes before what depends on it
+        EnableWindow(GetDlgItem(w,s.id),usable(s) && (!s.parent || (IsDlgButtonChecked(w,s.parent) && IsWindowEnabled(GetDlgItem(w,s.parent)))));
+    });
     EnableWindow(GetDlgItem(w,IDC_NESTED),nestedOff.empty());
     EnableWindow(GetDlgItem(w,IDC_LIMIT_MB),nestedOff.empty() && IsDlgButtonChecked(w,IDC_NESTED));
 }
@@ -35,11 +36,13 @@ void showResult(HWND w){
     if(!nestedOff.empty())SetDlgItemTextW(w,IDC_NESTED_NOTE,nestedOff.c_str());
 }
 void describe(HWND w,int id){
-    const auto o=option(id);
-    if(!o || GetWindowLongPtrW(w,DWLP_USER)==id)return; // the mouse moves a lot
+    const auto s=setting(id);
+    if(!s || GetWindowLongPtrW(w,DWLP_USER)==id)return; // the mouse moves a lot
     SetWindowLongPtrW(w,DWLP_USER,id);
-    std::wstring text=o->hint;
-    if(!usable(*o))text=(hooks?L"本体の処理が予測と異なっているか、別のプラグインが変更しています\n"
+    const wchar_t* hint{};
+    const auto length=LoadStringW(reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(w,GWLP_HINSTANCE)),id,reinterpret_cast<wchar_t*>(&hint),0);
+    std::wstring text(hint,length);
+    if(!usable(*s))text=(hooks?L"本体の処理が予測と異なっているか、別のプラグインが変更しています\n"
                               :L"この AviUtl2 のバージョンでは使えません\n")+text;
     SetDlgItemTextW(w,IDC_HINT,text.c_str());
 }
@@ -55,7 +58,7 @@ bool applyChecks(HWND w){
     }
     {
         std::scoped_lock lock(gate,figureGate);
-        for(auto& o:options)o.chosen=IsDlgButtonChecked(w,o.id)!=0;
+        eachSetting([&](auto& s){s.chosen=IsDlgButtonChecked(w,s.id)!=0;});
         applyOptions();
     }
     if(guessAgain)setNote(gaveUp,nullptr);
@@ -68,7 +71,7 @@ bool applyChecks(HWND w){
 INT_PTR CALLBACK settingsDialog(HWND w,UINT message,WPARAM wp,LPARAM){
     if(message==WM_INITDIALOG){
         guessAgain=false;
-        for(const auto& o:options)CheckDlgButton(w,o.id,o.chosen);
+        eachSetting([&](auto& s){CheckDlgButton(w,s.id,s.chosen);});
         const auto limit=nsb::cacheLimit();
         CheckDlgButton(w,IDC_NESTED,!limit || *limit);
         SendDlgItemMessageW(w,IDC_LIMIT_MB,EM_SETLIMITTEXT,7,0);
@@ -88,11 +91,9 @@ INT_PTR CALLBACK settingsDialog(HWND w,UINT message,WPARAM wp,LPARAM){
     if(message!=WM_COMMAND)return FALSE;
     const int id=LOWORD(wp);
     if(HIWORD(wp)==BN_SETFOCUS)describe(w,id);
-    else if(id==IDC_NESTED || option(id))enableChecks(w);
+    else if(id==IDC_NESTED || setting(id))enableChecks(w);
     else if(id==IDC_ALL_ON || id==IDC_ALL_OFF || id==IDC_DEFAULTS){
-        for(const auto& o:options)
-            if(id==IDC_DEFAULTS)CheckDlgButton(w,o.id,o.initial);
-            else if(o.id>=IDC_AHEAD)CheckDlgButton(w,o.id,id==IDC_ALL_ON);
+        eachSetting([&](auto& s){if(id==IDC_DEFAULTS || s.id>=IDC_AHEAD)CheckDlgButton(w,s.id,id!=IDC_ALL_OFF);});
         if(id==IDC_DEFAULTS){
             CheckDlgButton(w,IDC_NESTED,TRUE);
             SetDlgItemTextW(w,IDC_LIMIT_MB,L"");

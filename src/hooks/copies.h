@@ -40,6 +40,8 @@ FigureBuffer** copyFrame(Target* target,FigureBuffer** out,uint64_t asIs,double 
     }
     return out;
 }
+Setting settings[]{{IDC_PARTS,L"BlendParts",{{"parts",&copyParts}},[]{return added;}}};
+const Feature feature{.add=add,.settings=settings};
 }
 namespace buffers {
 // Every still picture object gets a copy of the cached picture in full size. Share the cached one instead. The host
@@ -119,6 +121,8 @@ uint64_t drawInto(Effect* effect,void* how,FigureBuffer* target,FigureBuffer* pi
     current={&effect->values()->matrix(),shape?nullptr:picture};
     return original::drawInto(effect,how,target,picture,shape);
 }
+Setting settings[]{{IDC_LEND,L"ShareParts",{{"lend",&lendCopies}},[]{return added;},IDC_SHARES}};
+const Feature feature{.add=add,.settings=settings};
 }
 namespace buffers {
 thread_local const void* cloneSite{};
@@ -146,4 +150,9 @@ FigureBuffer** cloneBuffer(FigureBuffer* from,FigureBuffer** out,double d){
     *out=made;
     return out;
 }
+}
+namespace sizes { // without the known size the pictures are not shared
+Setting settings[]{{IDC_SHARES,L"SharePictures",{{"shares",&shareStills}},[]{return added;}}};
+void enabled(){if(added)nsb::sharing={shareScene,[](ID3D11Texture2D* t){return shares.leave(t);}};}
+const Feature feature{.add=add,.settings=settings,.enabled=enabled};
 }

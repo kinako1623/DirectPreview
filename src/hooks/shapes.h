@@ -48,4 +48,9 @@ FigureBuffer** drawFigure(Figure* shape,FigureBuffer** out,void* scene,UINT w,UI
     if(watching)++stats.draws;
     return result;
 }
+Setting settings[]{
+    {IDC_FIGURES,L"Figures",{{"figures",&gpuFigures}},[]{return added;},IDC_DIRECT},
+    {IDC_STROKES,L"Strokes",{{"strokes",&gpuStrokes}},[]{return added;},IDC_FIGURES},
+};
+const Feature feature{.add=add,.settings=settings,.turn=[](bool playing,bool){if(!playing)painter={};},.closed=[]{if(!hooks)painter={};}};
 }

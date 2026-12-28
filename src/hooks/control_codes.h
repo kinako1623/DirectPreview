@@ -33,6 +33,11 @@ Regex* buildRegex(Regex* out,const wchar_t* pattern){
     static_cast<void(***)(void*)>(static_cast<void*>(out->locale))[0][1](out->locale); // _Incref
     return out;
 }
+bool install(avihook::Group& group,const nsb::Image& disk){
+    rdata=nsb::Image::fromModule(GetModuleHandleW(nullptr))->section(".rdata");
+    return add(group,disk);
+}
+const Feature feature{.add=install};
 }
 namespace tags {
 std::atomic<bool> ownTags{true};
@@ -60,4 +65,6 @@ uint64_t searchTag(const wchar_t* first,const wchar_t* stop,MatchResults* out,co
     }
     return original::searchTag(first,stop,out,regex,flags,before);
 }
+Setting settings[]{{IDC_TAGS,L"Tags",{{"tags",&ownTags},{"patterns",&sharedPatterns}},[]{return patterns::added;}}};
+const Feature feature{.add=add,.settings=settings};
 }
