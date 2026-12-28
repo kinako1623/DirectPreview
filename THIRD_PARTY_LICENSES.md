@@ -1,6 +1,6 @@
 # 第三者のライセンス
 
-PreviewDirect.aux2 は次のソフトウェアを含みます。
+DirectPreview.aux2 は次のソフトウェアを含みます。
 
 ## MinHook
 

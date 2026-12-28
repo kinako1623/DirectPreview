@@ -5,7 +5,7 @@
 // The .hooks files name every part of AviUtl2 by its address in 2.1.22, and resolve.py makes the .hooks.h files and the
 // table of addresses from them. After a change:
 //   uvx --with numpy --with pefile --with capstone python tools/resolve.py src/host/addresses.h src/host/*.hooks
-//       src/features/*/*.hooks src/app/*.hooks --versions FOLDER --rewritten 0x1e7090 --tolerant
+//       src/features/*/*.hooks --versions FOLDER --rewritten 0x1e7090 --tolerant
 // --tolerant lets the plugin use functions that are only similar to the known ones.
 namespace host {
 using Build=avihook::Build<Known>;
@@ -17,7 +17,7 @@ inline std::filesystem::path fileOf(HMODULE module){
 }
 inline std::filesystem::path hostFile(){return fileOf(nullptr);}
 extern "C" IMAGE_DOS_HEADER __ImageBase; // of this plugin
-// PreviewDirect.ini, or nothing if the path is too long.
+// DirectPreview.ini, or nothing if the path is too long.
 inline const std::filesystem::path& iniFile(){
     static const auto file=[]{auto f=fileOf(reinterpret_cast<HMODULE>(&__ImageBase));return f.empty()?f:f.replace_extension(L".ini");}();
     return file;

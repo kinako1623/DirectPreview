@@ -56,7 +56,7 @@ bool applyChecks(HWND w){
     bool saved=saveSettings();
     if(!scenesOff())saved=scene::saveCacheLimit(limit) && saved;
     if(!saved)MessageBoxW(w,L"設定を保存できませんでした。プラグインのフォルダーに書き込めるか確認してください。\n変更は今回の起動中のみ有効です",
-                          L"PreviewDirect",MB_OK|MB_ICONWARNING);
+                          L"DirectPreview",MB_OK|MB_ICONWARNING);
     return true;
 }
 INT_PTR CALLBACK settingsDialog(HWND w,UINT message,WPARAM wp,LPARAM){
@@ -93,7 +93,7 @@ INT_PTR CALLBACK settingsDialog(HWND w,UINT message,WPARAM wp,LPARAM){
         enableChecks(w);
     }
     else if(id==IDOK && !applyChecks(w)){
-        MessageBoxW(w,L"VRAM の上限には 1 以上の整数を入力してください",L"PreviewDirect",MB_OK|MB_ICONWARNING);
+        MessageBoxW(w,L"VRAM の上限には 1 以上の整数を入力してください",L"DirectPreview",MB_OK|MB_ICONWARNING);
         SetFocus(GetDlgItem(w,IDC_LIMIT_MB));
     }
     else if(id==IDOK || id==IDCANCEL)EndDialog(w,id);
@@ -101,7 +101,7 @@ INT_PTR CALLBACK settingsDialog(HWND w,UINT message,WPARAM wp,LPARAM){
 }
 void openSettings(HWND w,HINSTANCE module){
     if(editor && editor->get_edit_state()!=EDIT_HANDLE::EDIT_STATE_EDIT)
-        MessageBoxW(w,L"再生または出力を止めてから開いてください",L"PreviewDirect",MB_OK);
+        MessageBoxW(w,L"再生または出力を止めてから開いてください",L"DirectPreview",MB_OK);
     else DialogBoxW(module,MAKEINTRESOURCEW(IDD_SETTINGS),w,settingsDialog);
 }
 }

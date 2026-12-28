@@ -6,6 +6,7 @@
 #include <array>
 #include <algorithm>
 #include <cmath>
+#include <optional>
 #include "quad.h"
 #include "pixel.h"
 #include "trace.h"
@@ -127,7 +128,7 @@ struct Queue {
     static constexpr size_t budget=512ull*1024*1024;
     std::array<Frame,256> slots{}; // the host draws half a second ahead, or as long as the user sets
     UINT width{},height{},storedW{},storedH{};
-    size_t peakBytes{};
+    BENCH(size_t peakBytes{};)
     bool full{};
     ComPtr<ID3D11Device> src,dst;
     ComPtr<ID3D11DeviceContext> encoder,screen,commands;
@@ -184,7 +185,7 @@ struct Queue {
         allocated+=size_t(storedW)*storedH*4;
         if(!empty || allocated>budget){full=true;return nullptr;}
         if(!empty->open(src.Get(),dst.Get(),storedW,storedH)){*empty={};return nullptr;}
-        peakBytes=std::max(peakBytes,allocated);
+        BENCH(peakBytes=std::max(peakBytes,allocated);)
         return empty;
     }
     // Before push(). Taking the keyed mutex flushes the context, which is why it is a step of its own: the GPU is timed after it.
@@ -283,18 +284,18 @@ struct Screen {
             if(FAILED(chain->GetBuffer(0,IID_PPV_ARGS(&back))) ||
                FAILED(q.dst->CreateRenderTargetView(back.Get(),nullptr,&target)))return false;
         }
-        timeline.add("picture_wait");
+        BENCH(timeline.add("picture_wait");)
         if(f.consumer->AcquireSync(1,50)!=S_OK)return false;
-        timeline.add("picture_ready");
+        BENCH(timeline.add("picture_ready");)
         if(area.w!=r.w || area.h!=r.h){
             constexpr float black[]{0,0,0,1};
             dc->ClearRenderTargetView(target.Get(),black);
         }
         blit.draw(dc,target.Get(),f.view.Get(),area);
         if(FAILED(f.consumer->ReleaseSync(0)))return false;
-        timeline.add("present_begin");
+        BENCH(timeline.add("present_begin");)
         if(FAILED(chain->Present(0,0)))return false;
-        timeline.add("present_end");
+        BENCH(timeline.add("present_end");)
         if(!IsWindowVisible(child) || memcmp(&r,&bounds,sizeof r)){
             if(!SetWindowPos(child,HWND_TOP,r.x,r.y,r.w,r.h,SWP_NOACTIVATE|SWP_SHOWWINDOW))return false;
             bounds=r;

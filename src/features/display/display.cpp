@@ -3,7 +3,6 @@
 #include "playback.h"
 #include "display.hooks.h"
 #include <intrin.h>
-#include <fstream>
 #include <mutex>
 #include <optional>
 namespace display {
@@ -27,7 +26,7 @@ Layout layout(display::Panel* target) {
     v.zoom=target->zoom()?*target->zoom():-1;
     return v;
 }
-using preview::trial;
+BENCH(using preview::trial;)
 Picture& shownPicture(void* image){return static_cast<Shown*>(image)->picture();}
 bool matchesPicture(void* image,UINT w,UINT h){
     const auto& p=shownPicture(image);
@@ -68,7 +67,8 @@ struct alignas(32) ColorTarget {
     }
     ~ColorTarget(){dropColorTarget(memory);}
 };
-// Benchmark only, off by default: GPU time of the color pass and the copy or scale into the queue. With these
+#ifdef PREVIEW_BENCH
+// Off by default: GPU time of the color pass and the copy or scale into the queue. With these
 // queries in flight the NVIDIA driver keeps what every draw frees, about 1 KB each, up to a gigabyte.
 struct GpuClock {
     preview::ComPtr<ID3D11Query> q[8][3];
@@ -112,13 +112,13 @@ struct GpuClock {
         ++pending;open=false;
     }
 };
+#endif
 // What lasts for one playback. A new object ends the old one: its members go from the last to the first, so the clock and
 // the window go before the queue, whose context still has the picture of the window set.
 struct Playback {
     preview::Queue queue;
     std::optional<ColorTarget> color;
     preview::Screen screen;
-    std::optional<GpuClock> gpuClock;
     Counts stats;
     int kind=0;             // of its player: the host plays the project and a scene in panels of their own
     bool layoutKnown=false; // the panel has shown a picture, so seen is about this playback
@@ -126,6 +126,7 @@ struct Playback {
     int failure=0;          // why the rest of it goes without us
     // A busy GPU can miss one deadline. Leave the GPU path only after three failures in a row.
     int sendFailures=0,drawFailures=0;
+    BENCH(std::optional<GpuClock> gpuClock;)
 };
 static_assert(offsetof(Playback,queue)<offsetof(Playback,screen));
 // The panel that was the last to show a picture. The next playback starts with it, so that its first pictures are small.
@@ -138,11 +139,11 @@ Seen seen;
 struct { int kind=0; bool again=false; preview::Mark earlier; } current; // again: the host keeps the picture for the next round and needs its pixels
 Ended ended;
 
-bool persistent(int& count){return ++count>=3 || !trial.recover;}
+bool persistent(int& count){return ++count>=3 BENCH(|| !trial.recover);}
 // Its size and zoom may have changed while stopped, and a fixed zoom can't show small frames, so read them again.
 bool fitted(){
     if(play->layoutKnown)return seen.valid;
-    if(!trial.seed || !seen.valid || current.kind!=seen.kind || !IsWindow(seen.layout.window))return false;
+    if(BENCH(!trial.seed ||) !seen.valid || current.kind!=seen.kind || !IsWindow(seen.layout.window))return false;
     const auto fresh=layout(seen.panel);
     if(fresh.window!=seen.layout.window || fresh.zoom!=0)return false;
     seen.layout.box=fresh.box;
@@ -150,7 +151,7 @@ bool fitted(){
 }
 bool send(void* out,Target* src) {
     using namespace preview;
-    auto& [queue,color,screen,gpuClock,stats,kind,layoutKnown,preload,failure,sendFailures,drawFailures]=*play;
+    auto& [queue,color,screen,stats,kind,layoutKnown,preload,failure,sendFailures,drawFailures BENCH(,gpuClock)]=*play;
     if(!src->texture())return false;
     UINT w=src->w(),h=src->h();
     ComPtr<ID3D11Device> device;
@@ -164,28 +165,28 @@ bool send(void* out,Target* src) {
     if(!queue.init(device.Get(),w,h,fits?seen.layout.box:Rect{}))return false;
     auto frame=queue.claim();
     if(!frame)return false;
-    stats.format=d.Format;
+    BENCH(stats.format=d.Format;)
     if(!queue.acquire(frame))return false;
-    if(trial.clock){
+    BENCH(if(trial.clock){
         if(!gpuClock)gpuClock.emplace();
         gpuClock->begin(device.Get(),queue.encoder.Get(),stats);
-    }
+    })
     // The color pass and queue copy share one immediate context, so the next pass can reuse the target.
     if(!color || (*color)->service()!=src->service() || (*color)->w()!=w || (*color)->h()!=h){
         auto& buffer=color.emplace(src->service());
         makeColorTarget(buffer.memory,w,h);
-        if(!buffer->texture()){color.reset();if(gpuClock)gpuClock->end();*frame={};return false;}
+        if(!buffer->texture()){color.reset();BENCH(if(gpuClock)gpuClock->end();)*frame={};return false;}
     }
     const auto shader=&(*static_cast<ColorService**>(out))->shader();
     convertColor(shader,color->memory,original.Get(),0);
     const bool pushed=queue.push(frame,out,(*color)->texture());
-    if(gpuClock)gpuClock->end();
+    BENCH(if(gpuClock)gpuClock->end();)
     if(!pushed)return false;
     if(fits){
-        if(stats.storedW && (stats.storedW!=frame->w || stats.storedH!=frame->h))++stats.resizes;
+        BENCH(if(stats.storedW && (stats.storedW!=frame->w || stats.storedH!=frame->h))++stats.resizes;)
         stats.storedW=frame->w;stats.storedH=frame->h;
-        if(frame->w<w || frame->h<h)++stats.scaled;
-        if(!layoutKnown)++stats.seeded;
+        BENCH(if(frame->w<w || frame->h<h)++stats.scaled;)
+        BENCH(if(!layoutKnown)++stats.seeded;)
     }
     return true;
 }
@@ -199,33 +200,35 @@ void queuePicture(Player** self,int number,Target* src){
     original::queuePicture(self,number,src);
     std::exchange(current.earlier,{}).wait();
 }
-int frameNumber(const void* image){int n;memcpy(&n,static_cast<const BYTE*>(image)-8,sizeof n);return n;} // for the benchmark
+BENCH(int frameNumber(const void* image){int n;memcpy(&n,static_cast<const BYTE*>(image)-8,sizeof n);return n;})
 uintptr_t readFrame(void* out,Target* src) {
     if(_ReturnAddress()!=readForPlayback() || !src)return original::readFrame(out,src);
-    auto start=Clock::now();
-    const auto c0=preview::threadCycles();
-    const int number=preview::timeline.on?frameNumber(out):-1;
-    preview::timeline.add("read_begin",number);
-    preview::commands.frame();
+    BENCH(
+        const auto start=Clock::now();
+        const auto c0=preview::threadCycles();
+        const int number=preview::timeline.on?frameNumber(out):-1;
+        preview::timeline.add("read_begin",number);
+        preview::commands.frame();
+    )
     bool gpu=false;
     {
         std::lock_guard lock(gate);
         auto& p=*play;
         p.kind=current.kind;
         p.queue.forget(out);
-        if(direct && !current.again && !trial.verify && (fitted() || (!p.layoutKnown && p.preload)) && !p.failure){
+        if(direct && !current.again BENCH(&& !trial.verify) && (fitted() || (!p.layoutKnown && p.preload)) && !p.failure){
             try{gpu=send(out,src);}catch(...){gpu=false;}
             if(gpu){
                 p.sendFailures=0;
                 if(pace)current.earlier=p.queue.before(1);
-                preview::timeline.follow(p.queue.fence.Get(),p.queue.pushed,number);
+                BENCH(preview::timeline.follow(p.queue.fence.Get(),p.queue.pushed,number);)
             }
             else if(fitted() && !p.queue.full && persistent(p.sendFailures))p.failure=2;
             if(!gpu)p.preload=false;
         }
     }
     uintptr_t ret=gpu?0:original::readFrame(out,src);
-    preview::timeline.add("read_end",number,gpu);
+    BENCH(preview::timeline.add("read_end",number,gpu);)
 #ifdef PREVIEW_PIXEL_CHECK
     if(trial.verify && !gpu && matchesPicture(out,src->w(),src->h())){
         const int at=frameNumber(out);
@@ -236,19 +239,21 @@ uintptr_t readFrame(void* out,Target* src) {
         }
     }
 #endif
-    double cost=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
-    const auto cycles=preview::threadCycles()-c0;
+    BENCH(
+        const double cost=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+        const auto cycles=preview::threadCycles()-c0;
+    )
     std::lock_guard lock(gate);
     auto& stats=play->stats;
-    stats.readCycles+=cycles;
-    if(!stats.requests){
-        stats.start=start;
-        play->preload=!gpu && direct && seen.layout.zoom==0 && matchesPicture(out,src->w(),src->h());
-    }
+    BENCH(
+        if(!stats.requests)stats.start=start;
+        stats.readCycles+=cycles;
+        stats.ms+=cost;
+        if(!gpu)stats.bytes+=uint64_t(src->w())*src->h()*4;
+    )
+    if(!stats.requests)play->preload=!gpu && direct && seen.layout.zoom==0 && matchesPicture(out,src->w(),src->h());
     stats.requests++;
-    stats.ms+=cost;
     if(gpu)++stats.sent;
-    else stats.bytes+=uint64_t(src->w())*src->h()*4;
     return ret;
 }
 uintptr_t displayFrame(Panel* target,Shown* image) {
@@ -256,11 +261,13 @@ uintptr_t displayFrame(Panel* target,Shown* image) {
     if(site!=shownByPlayer() && site!=shownByScene())return original::displayFrame(target,image);
     bool queued=false,shown=false;
     MappedPicture fallback;
-    const int number=preview::timeline.on?frameNumber(image):-1;
-    preview::timeline.add("show_begin",number);
+    BENCH(
+        const int number=preview::timeline.on?frameNumber(image):-1;
+        preview::timeline.add("show_begin",number);
+    )
     {
         std::lock_guard lock(gate);
-        auto& [queue,color,screen,gpuClock,stats,kind,layoutKnown,preload,failure,sendFailures,drawFailures]=*play;
+        auto& [queue,color,screen,stats,kind,layoutKnown,preload,failure,sendFailures,drawFailures BENCH(,gpuClock)]=*play;
         seen={target,kind,layout(target)};
         const bool ready=seen.valid=seen.layout.valid();
         layoutKnown=true;
@@ -270,21 +277,21 @@ uintptr_t displayFrame(Panel* target,Shown* image) {
                 auto r=preview::fit(seen.layout.box,queue.width,queue.height);
                 auto area=preview::viewport(r,queue.width,queue.height,f->w,f->h);
                 shown=screen.draw(queue,*f,seen.layout.window,r,area);
-                if(shown && (area.w!=r.w || area.h!=r.h))++stats.centered;
+                BENCH(if(shown && (area.w!=r.w || area.h!=r.h))++stats.centered;)
             }
             if(!ready && fallback.open(queue,image,*f)){
                 ++stats.mapped;
-                stats.bytes+=uint64_t(f->w)*f->h*4;
+                BENCH(stats.bytes+=uint64_t(f->w)*f->h*4;)
             }
             else if(!shown){
                 *f={};
                 // A minimized or fixed-zoom panel can't take small frames. Drop them and keep
                 // the GPU path for when the panel is valid again, unless drawing itself keeps failing.
-                if(ready || !trial.recover){
+                if(ready BENCH(|| !trial.recover)){
                     ++stats.missed;
                     if(persistent(drawFailures))failure=3;
                 }
-                else ++stats.dropped;
+                BENCH(else ++stats.dropped;)
             }
             else {
                 drawFailures=0;
@@ -296,17 +303,17 @@ uintptr_t displayFrame(Panel* target,Shown* image) {
     }
     uintptr_t ret=0;
     if(fallback.staging || !queued)ret=original::displayFrame(target,image);
-    preview::timeline.add("show_end",number,shown);
+    BENCH(preview::timeline.add("show_end",number,shown);)
     if(watching && (!queued || shown || fallback.staging)){
         std::lock_guard lock(gate);
         auto& stats=play->stats;
         const auto now=Clock::now();
         if(!stats.displayed++)stats.first=now;
-        else{
+        BENCH(else{
             const double gap=std::chrono::duration<double,std::milli>(now-stats.last).count();
             stats.longest=std::max(stats.longest,gap);
             stats.drift+=std::abs(gap-trial.frameMs);
-        }
+        })
         stats.last=now;
     }
     return ret;
@@ -327,7 +334,7 @@ void turn(bool playing,bool){
     ended={};
     // The next one may have begun by now. Then begin() has ended the old one, and the pictures of this one must stay.
     if(player::added && editor->get_edit_state()==EDIT_HANDLE::EDIT_STATE_PLAY)return;
-    ended={play->stats,seen.layout.box,seen.layout.zoom,play->layoutKnown && seen.valid,play->failure,play->queue.peakBytes};
+    ended={play->stats BENCH(,seen.layout.box,seen.layout.zoom,play->layoutKnown && seen.valid,play->failure,play->queue.peakBytes)};
     play.emplace();
 }
 const Feature feature{.add=add,.settings=settings,.turn=turn};
@@ -376,7 +383,7 @@ std::optional<double> untilNext(Player* player){
 }
 void updateVideo(Player* player){
     const auto playing=[&]{return yieldWait && player->playing();};
-    if(preview::timeline.on)preview::timeline.add("update_begin",int(player->queued()),playClock(player));
+    BENCH(if(preview::timeline.on)preview::timeline.add("update_begin",int(player->queued()),playClock(player));)
     double start=0;
     bool held=false;
     if(playing()){
@@ -387,7 +394,7 @@ void updateVideo(Player* player){
     }
     original::updateVideo(player);
     if(held)player->start()=start;
-    if(preview::timeline.on)preview::timeline.add("update_end",int(player->queued()));
+    BENCH(if(preview::timeline.on)preview::timeline.add("update_end",int(player->queued()));)
     if(!playing())return;
     LARGE_INTEGER due;
     due.QuadPart=-int64_t(preview::nextLook(untilNext(player),lookPeriod/1000.)*1e7);

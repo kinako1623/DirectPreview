@@ -1,10 +1,10 @@
-# PreviewDirect
+# DirectPreview
 
-[![Release](https://img.shields.io/github/v/release/kinako1623/PreviewDirect?include_prereleases)](https://github.com/kinako1623/PreviewDirect/releases)
-[![Downloads](https://img.shields.io/github/downloads/kinako1623/PreviewDirect/total)](https://github.com/kinako1623/PreviewDirect/releases)
-[![License](https://img.shields.io/github/license/kinako1623/PreviewDirect)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/kinako1623/DirectPreview?include_prereleases)](https://github.com/kinako1623/DirectPreview/releases)
+[![Downloads](https://img.shields.io/github/downloads/kinako1623/DirectPreview/total)](https://github.com/kinako1623/DirectPreview/releases)
+[![License](https://img.shields.io/github/license/kinako1623/DirectPreview)](LICENSE)
 
-[AviUtl2](https://spring-fragrance.mints.ne.jp/aviutl/) のプレビュー再生とシーンの入れ子を高速化するプラグインです。
+[AviUtl2](https://spring-fragrance.mints.ne.jp/aviutl/) のプレビュー再生とシーンの入れ子を高速化するプラグインです。0.17.4 までの名前は PreviewDirect です。
 
 ![設定ウィンドウ](assets/settings.png)
 
@@ -63,7 +63,7 @@
 
 動作環境に記載のない新しい AviUtl2 では、処理が変わった関数の代わりに命令列の近い関数を探して使用します。検出された関数が元の挙動と同じである保証はありません。
 
-この状態で異常終了した場合、次回起動時から近い関数を使わなくなります。AviUtl2 か PreviewDirect を更新するか、設定ウィンドウの「初期設定に戻す」→「OK」を押すと、次回起動時に再び探します。
+この状態で異常終了した場合、次回起動時から近い関数を使わなくなります。AviUtl2 か DirectPreview を更新するか、設定ウィンドウの「初期設定に戻す」→「OK」を押すと、次回起動時に再び探します。
 
 ## 注意事項
 
@@ -78,19 +78,21 @@
 
 ### 導入
 
-1. [Releases](https://github.com/kinako1623/PreviewDirect/releases) から `PreviewDirect.aux2` をダウンロードします。
-2. `PreviewDirect.aux2` を AviUtl2 のプレビュー画面にドラッグ＆ドロップします。
+1. [Releases](https://github.com/kinako1623/DirectPreview/releases) から `DirectPreview.aux2` をダウンロードします。
+2. `DirectPreview.aux2` を AviUtl2 のプレビュー画面にドラッグ＆ドロップします。
 3. NestedSceneBoost.aux2 を導入済みの場合は、AviUtl2 を終了して Plugin フォルダの外へ移動します。
 
 手動で導入する場合は、AviUtl2 を終了したうえで `C:\ProgramData\aviutl2\Plugin` に配置してください。
 
 ### 更新
 
-AviUtl2 を終了し、Plugin フォルダ内の `PreviewDirect.aux2` を上書きします。
+AviUtl2 を終了し、Plugin フォルダ内の `DirectPreview.aux2` を上書きします。
+
+PreviewDirect から更新する場合は、AviUtl2 を終了して `PreviewDirect.aux2` を削除し、`DirectPreview.aux2` を導入してください。以前の設定は初回起動時に引き継ぎます。
 
 ### 削除
 
-AviUtl2 を終了し、Plugin フォルダから `PreviewDirect.aux2` と `PreviewDirect.ini` を削除します。
+AviUtl2 を終了し、Plugin フォルダから `DirectPreview.aux2` と `DirectPreview.ini` を削除します。
 
 ## 使い方
 
@@ -99,7 +101,7 @@ AviUtl2 を終了し、Plugin フォルダから `PreviewDirect.aux2` と `Previ
 
 ## 設定
 
-再生と出力を止め、「設定」→「プラグイン設定」→「PreviewDirect」から開きます。
+再生と出力を止め、「設定」→「プラグイン設定」→「DirectPreview」から開きます。
 
 <details>
 <summary><b>プレビュー設定</b></summary>
@@ -148,12 +150,12 @@ AviUtl2 を終了し、Plugin フォルダから `PreviewDirect.aux2` と `Previ
 
 ## 不具合の報告
 
-[Issues](https://github.com/kinako1623/PreviewDirect/issues) または Discord（`kinakomotii1219`）へ、以下の情報を添えて報告してください。
+[Issues](https://github.com/kinako1623/DirectPreview/issues) または Discord（`kinakomotii1219`）へ、以下の情報を添えて報告してください。
 
 - AviUtl2 のバージョンと GPU 名
 - 原因となっている項目
 - 設定ウィンドウの「前回の再生」の内容
-- AviUtl2 のログのうち `PreviewDirect:` で始まる行
+- AviUtl2 のログのうち `DirectPreview:` で始まる行
 
 ## ビルド方法
 

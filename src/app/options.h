@@ -28,16 +28,21 @@ std::wstring pairName(){
 }
 std::wstring note(const wchar_t* key){
     wchar_t text[64]{};
-    GetPrivateProfileStringW(L"PreviewDirect",key,L"",text,64,iniFile().c_str());
+    GetPrivateProfileStringW(L"DirectPreview",key,L"",text,64,iniFile().c_str());
     return text;
 }
-void setNote(const wchar_t* key,const wchar_t* text){WritePrivateProfileStringW(L"PreviewDirect",key,text,iniFile().c_str());}
+void setNote(const wchar_t* key,const wchar_t* text){WritePrivateProfileStringW(L"DirectPreview",key,text,iniFile().c_str());}
 void loadSettings(){
     if(iniFile().empty())return;
-    eachSetting([](auto& s){s.chosen=GetPrivateProfileIntW(L"PreviewDirect",s.key,1,iniFile().c_str())!=0;});
+    // The plugin was called PreviewDirect until 0.17.4. Its settings stay in their old section until new ones are saved.
+    MoveFileW(fs::path(iniFile()).replace_filename(L"PreviewDirect.ini").c_str(),iniFile().c_str()); // not if we have our own
+    eachSetting([](auto& s){
+        const auto before=GetPrivateProfileIntW(L"PreviewDirect",s.key,1,iniFile().c_str());
+        s.chosen=GetPrivateProfileIntW(L"DirectPreview",s.key,before,iniFile().c_str())!=0;
+    });
     const auto pair=pairName();
     // Windows closes it with the program, however that ends. The others must not hold on to it.
-    firstHere=CreateMutexW(nullptr,FALSE,(L"PreviewDirect-"+std::to_wstring(std::hash<std::wstring>{}(iniFile().native()))).c_str());
+    firstHere=CreateMutexW(nullptr,FALSE,(L"DirectPreview-"+std::to_wstring(std::hash<std::wstring>{}(iniFile().native()))).c_str());
     if(firstHere && GetLastError()==ERROR_ALREADY_EXISTS)CloseHandle(std::exchange(firstHere,nullptr));
     if(firstHere && note(guessing)==pair){
         setNote(gaveUp,pair.c_str());
@@ -52,7 +57,7 @@ void markGuesses(bool running){
 }
 bool saveSettings(){
     bool saved=!iniFile().empty();
-    eachSetting([&](auto& s){saved=saved && WritePrivateProfileStringW(L"PreviewDirect",s.key,s.chosen?L"1":L"0",iniFile().c_str());});
+    eachSetting([&](auto& s){saved=saved && WritePrivateProfileStringW(L"DirectPreview",s.key,s.chosen?L"1":L"0",iniFile().c_str());});
     return saved;
 }
 }

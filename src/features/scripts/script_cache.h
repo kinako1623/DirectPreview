@@ -138,7 +138,7 @@ public:
     }
 private:
     static constexpr int registry=-10000,globals=-10002;
-    static constexpr const char* function="PreviewDirect_numbers"; // no script has that name. lua.dll takes only ASCII
+    static constexpr const char* function="DirectPreview_numbers"; // no script has that name. lua.dll takes only ASCII
     struct Kept { int ref; std::vector<std::string> pieces; };
     struct State { std::unordered_multimap<uint64_t,Kept> kept; std::unordered_set<uint64_t> seen; size_t bytes=0; bool known=false; };
     static inline std::mutex lock;

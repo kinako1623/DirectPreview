@@ -1,14 +1,20 @@
 #pragma once
 #include "hooks.h"
 #include "settings.h"
+#include "trace.h"
 #include <atomic>
 #include <span>
 // What a part of the plugin says about itself. It stands behind its hooks. app/plugin.cpp lists the
 // parts and calls them in that order.
-struct Switch { const char* key; std::atomic<bool>* on; }; // key: in PreviewBench.flag
+struct Switch {
+    BENCH(const char* key=nullptr;) // in PreviewBench.flag
+    std::atomic<bool>* on=nullptr;
+    constexpr Switch()=default;
+    constexpr Switch([[maybe_unused]] const char* name,std::atomic<bool>* value):BENCH(key(name),)on(value){}
+};
 struct Setting {
     int id;             // its checkbox, and the text in settings.rc that explains it
-    const wchar_t* key; // in PreviewDirect.ini
+    const wchar_t* key; // in DirectPreview.ini
     Switch switches[2];
     bool(*found)();     // the host has the code as we know it and nobody else changed it
     int parent=0;       // works only together with this one, which comes before it

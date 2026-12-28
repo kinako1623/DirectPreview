@@ -1,12 +1,14 @@
 #include "pictures.h"
 #include "shaders.h"
 #include "textures.h"
-#include "trace.h"
 #include "visibility.h"
 #include "host.h"
 #include "playback.h"
 #include "pictures.hooks.h"
+#include <d3d11.h>
+#include <dxgi1_4.h>
 #include <intrin.h>
+#include <wrl/client.h>
 #include <array>
 #include <mutex>
 #include <string>
@@ -146,12 +148,12 @@ Setting settings[]{{IDC_LEND,L"ShareParts",{{"lend",&lendCopies}},[]{return adde
 const Feature feature{.add=add,.settings=settings};
 }
 namespace buffers {
-thread_local const void* cloneSite{};
-const void* cloning(){return cloneSite;}
 FigureBuffer** cloneBuffer(FigureBuffer* from,FigureBuffer** out,double d){
     const auto site=_ReturnAddress();
-    struct Site { ~Site(){cloneSite=nullptr;} } done;
-    cloneSite=site;
+    BENCH(
+        struct Site { ~Site(){preview::asker=nullptr;} } done;
+        preview::asker=site;
+    )
     // A script that draws with a blend mode copies its target here and at once a second time in the same way.
     if(site==clonedTarget() && blending::copyParts){
         preview::Area part;
@@ -238,11 +240,7 @@ void turn(bool playing,bool editing){
     if(!roomy)usualRoom();
     if(!playing)preview::views.clear();
 }
-bool install(avihook::Group& group,const nsb::Image& disk){
-    preview::commands.asker=&cloning;
-    return add(group,disk);
-}
-const Feature feature{.add=install,.settings=settings,.turn=turn};
+const Feature feature{.add=add,.settings=settings,.turn=turn};
 }
 namespace shaders {
 // A script's shader may read the picture that it draws to. The host has the target set by then and copies the whole

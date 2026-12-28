@@ -1,5 +1,10 @@
 #pragma once
-// Benchmark only: where the time of a playback goes. Without PreviewBench.flag only threadCycles() runs.
+// Finds out where the time of a playback goes. Only "build.cmd bench" defines PREVIEW_BENCH. The plugin that is given out has
+// nothing of what stands in BENCH().
+#ifndef PREVIEW_BENCH
+#define BENCH(...)
+#else
+#define BENCH(...) __VA_ARGS__
 #include <windows.h>
 #include <d3d11_4.h>
 #include <wrl/client.h>
@@ -86,6 +91,7 @@ private:
     }
 };
 inline Timeline timeline;
+inline thread_local const void* asker{}; // for whom the host's general copy function works
 // Switches from PreviewBench.flag, for A/B runs in one build.
 inline struct Trial {
     std::atomic<bool> seed{true},recover{true},verify{false},clock{false};
@@ -121,7 +127,6 @@ public:
         [&]<int... k>(std::integer_sequence<int,k...>){((table[watched[k].method]=&call<k>),...);}(std::make_integer_sequence<int,int(std::size(watched))>{});
         *reinterpret_cast<Method**>(host)=table;
     }
-    const void* (*asker)()=nullptr; // for whom the host's general copy function works
     void frame(){if(context){std::lock_guard hold(lock);++frames;}}
     // Commands the GPU has not finished yet are left out; the sums are scaled to the ones that are.
     void save(const std::filesystem::path& path){
@@ -259,8 +264,7 @@ template<int i>uintptr_t Commands::call(void* o,uintptr_t a,uintptr_t b,uintptr_
     if(!me.frequency)me.measureFrequency();
     static const auto host=reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
     static const auto size=reinterpret_cast<const IMAGE_NT_HEADERS*>(host+reinterpret_cast<const IMAGE_DOS_HEADER*>(host)->e_lfanew)->OptionalHeader.SizeOfImage;
-    const auto asked=me.asker?me.asker():nullptr;
-    const auto site=reinterpret_cast<uintptr_t>(asked?asked:_ReturnAddress())-host;
+    const auto site=reinterpret_cast<uintptr_t>(asker?asker:_ReturnAddress())-host;
     char at[24]{};
     if(site<size)sprintf_s(at," at %zx",site); // which part of the host asked for it
     Pending p{me.describe(watched[i],a,b,c,f)+at,me.query(),me.counts?nullptr:me.query(),0};
@@ -276,3 +280,4 @@ template<int i>uintptr_t Commands::call(void* o,uintptr_t a,uintptr_t b,uintptr_
     return result;
 }
 }
+#endif

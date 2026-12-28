@@ -1,8 +1,10 @@
-#include "bench.h"
 #include "settings_window.h"
+#ifdef PREVIEW_BENCH
+#include "bench.h"
+#endif
 // The parent of a setting comes before it, because the settings window enables them in this order.
 std::span<const Feature* const> features(){
-    static constexpr const Feature* all[]{&measure::feature,&display::feature,&shapes::feature,&texts::feature,&patterns::feature,&tags::feature,
+    static constexpr const Feature* all[]{&display::feature,&shapes::feature,&texts::feature,&patterns::feature,&tags::feature,
         &movies::feature,&reads::feature,&blocks::feature,&stills::feature,&models::feature,&blending::feature,&buffers::feature,&sizes::feature,
         &lending::feature,&shaders::feature,&vertices::feature,&player::feature,&scene::feature,&scripts::feature};
     return all;
@@ -33,6 +35,7 @@ bool install() try {
     for(const auto part:features())if(part->add)part->add(*g,*disk);
     if(!g->empty())g->enable();
     hooks=g.release();
+    BENCH(measure::prepare();)
     return true;
 } catch(...){return false;}
 std::atomic<bool> gone{false};
@@ -41,17 +44,19 @@ void finish(bool editing){
     for(const auto part:features())if(part->turn)part->turn(false,editing);
     const bool shown=display::ended.stats.requests;
     if(shown)previous={display::ended,drawing::ended};
-    if(!measure::csv.empty())measure::save(shown?&previous:nullptr);
+    BENCH(if(!measure::csv.empty())measure::save(shown?&previous:nullptr);)
 }
 // The host calls this on a thread of its own, some time after the change, and once for an end and a start in a row.
 void onState(void*) {
-    EDIT_INFO info{};
-    if(!measure::csv.empty() && !gone)editor->get_edit_info(&info,sizeof info); // takes a lock of the host, so before ours
+    BENCH(
+        EDIT_INFO info{};
+        if(!measure::csv.empty() && !gone)editor->get_edit_info(&info,sizeof info); // takes a lock of the host, so before ours
+    )
     std::lock_guard lock(turning);
     if(gone)return; // the host drops what get_edit_state() reads before it ends this thread
     const auto state=editor->get_edit_state();
     if(state!=EDIT_HANDLE::EDIT_STATE_PLAY)return finish(state==EDIT_HANDLE::EDIT_STATE_EDIT);
-    if(!measure::csv.empty())measure::start(info.rate>0?1000.*info.scale/info.rate:0);
+    BENCH(if(!measure::csv.empty())measure::start(info.rate>0?1000.*info.scale/info.rate:0);)
     for(const auto part:features())if(part->turn)part->turn(true,false);
     watching=true;
 }
@@ -65,7 +70,7 @@ void uninstall(){
 }
 EXTERN_C __declspec(dllexport) DWORD RequiredVersion(){return 2012100;}
 EXTERN_C __declspec(dllexport) COMMON_PLUGIN_TABLE* GetCommonPluginTable(){
-    static COMMON_PLUGIN_TABLE info{L"PreviewDirect",L"PreviewDirect " PREVIEW_VERSION L" プレビュー再生の高速化"};
+    static COMMON_PLUGIN_TABLE info{L"DirectPreview",L"DirectPreview " PREVIEW_VERSION L" プレビュー再生の高速化"};
     return &info;
 }
 EXTERN_C __declspec(dllexport) void InitializeLogger(LOG_HANDLE* handle){host::logger=handle;}
@@ -78,7 +83,7 @@ EXTERN_C __declspec(dllexport) void RegisterPlugin(HOST_APP_TABLE* host){
     const bool installed=editor && install();
     applyOptions();
     if(installed)host->register_event_listener(EVENT_TYPE::CHANGE_EDIT_STATE,nullptr,onState);
-    host->register_config_menu(L"PreviewDirect",openSettings);
+    host->register_config_menu(L"DirectPreview",openSettings);
 }
 EXTERN_C __declspec(dllexport) void UninitializePlugin(){
     markGuesses(false);

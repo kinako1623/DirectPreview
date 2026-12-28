@@ -12,7 +12,6 @@ alignas(4096) static BYTE running[16<<20];
 #define GetModuleHandleW(name) reinterpret_cast<HMODULE>(running)
 #include "../src/host/host.h"
 #undef GetModuleHandleW
-#include "../src/app/bench.hooks.h"
 #include "../src/features/display/display.hooks.h"
 #include "../src/features/drawing/drawing.hooks.h"
 #include "../src/features/meshes/meshes.hooks.h"
@@ -86,7 +85,7 @@ void testQueue(ID3D11Device* dev){
     assert(large.init(dev,3840,2160,{0,0,640,480}));
     assert(large.storedW==640 && large.storedH==360);
     assert(sent(large,large.claim(),keys,src.Get()));
-    assert(large.peakBytes==(3840*2160+640*360)*4);
+    BENCH(assert(large.peakBytes==(3840*2160+640*360)*4);)
     D3D11_MAPPED_SUBRESOURCE earlyMap{};
     assert(large.mapOriginal(*early,earlyMap));
     for(UINT y=0;y<2160;y++)assert(!memcmp(input.data(),static_cast<BYTE*>(earlyMap.pData)+earlyMap.RowPitch*y,3840*4));
@@ -855,7 +854,7 @@ void testBuilds(){
         supported++;
         assert(image->size()<=sizeof running);
         memcpy(running,image->at(0),image->size());
-        const std::pair<const char*,bool(*)(const nsb::Image&)> parts[]{{"display",display::hasAll},{"player",player::hasAll},{"measure",measure::hasAll},
+        const std::pair<const char*,bool(*)(const nsb::Image&)> parts[]{{"display",display::hasAll},{"player",player::hasAll},
             {"shapes",shapes::hasAll},{"texts",texts::hasAll},{"patterns",patterns::hasAll},{"tags",tags::hasAll},{"blending",blending::hasAll},
             {"buffers",buffers::hasAll},{"sizes",sizes::hasAll},{"lending",lending::hasAll},{"shaders",shaders::hasAll},{"movies",movies::hasAll},
             {"reads",reads::hasAll},{"blocks",blocks::hasAll},{"stills",stills::hasAll},{"vertices",vertices::hasAll},{"models",models::hasAll},{"scene",scene::hasAll}};
@@ -947,6 +946,7 @@ template<int library>void testScripts(const wchar_t* file){
     Kept::forget(R);close(R);
     printf("PASS: scripts run from their parsed form with the settings of each time in %ls\n",file);
 }
+#ifdef PREVIEW_BENCH
 // The benchmark's own instruments: they must see every command, leave the context as it was and follow the GPU.
 void testTrace(ID3D11Device* dev){
     namespace fs=std::filesystem;
@@ -958,7 +958,7 @@ void testTrace(ID3D11Device* dev){
     assert(SUCCEEDED(dev->CreateRenderTargetView(to.Get(),nullptr,&target)) && SUCCEEDED(dev->CreateShaderResourceView(from.Get(),nullptr,&view)));
     preview::Blit blit;
     assert(blit.init(dev));
-    const auto file=fs::temp_directory_path()/"PreviewDirect-trace-test.csv";
+    const auto file=fs::temp_directory_path()/"DirectPreview-trace-test.csv";
     const auto read=[&]{std::ifstream f(file);return std::string(std::istreambuf_iterator<char>(f),{});};
     const auto methods=*reinterpret_cast<void**>(dc.Get());
     for(bool counts:{false,true}){
@@ -993,6 +993,7 @@ void testTrace(ID3D11Device* dev){
     fs::remove(file,e);
     puts("PASS: commands counted and timed without changing the context, and the GPU followed");
 }
+#endif
 // When the UI thread looks at the pictures again, and that sound which starts anew does not move the clock.
 void testShowTime(){
     using preview::nextLook;
@@ -1070,7 +1071,7 @@ int main(){
     testTeardown(dev.Get());
     testResize(dev.Get());
     testTextures(dev.Get());
-    testTrace(dev.Get());
+    BENCH(testTrace(dev.Get());)
     testFigures(dev.Get());
     testOddFootprint(dev.Get());
     testBlit(dev.Get());
