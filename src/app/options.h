@@ -37,7 +37,7 @@ void loadSettings(){
     // The plugin was called PreviewDirect until 0.17.4. Its settings stay in their old section until new ones are saved.
     MoveFileW(fs::path(iniFile()).replace_filename(L"PreviewDirect.ini").c_str(),iniFile().c_str()); // not if we have our own
     eachSetting([](auto& s){
-        const auto before=GetPrivateProfileIntW(L"PreviewDirect",s.key,1,iniFile().c_str());
+        const auto before=GetPrivateProfileIntW(L"PreviewDirect",s.key,s.usual,iniFile().c_str());
         s.chosen=GetPrivateProfileIntW(L"DirectPreview",s.key,before,iniFile().c_str())!=0;
     });
     const auto pair=pairName();

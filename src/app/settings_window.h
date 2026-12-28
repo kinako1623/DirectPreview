@@ -84,8 +84,9 @@ INT_PTR CALLBACK settingsDialog(HWND w,UINT message,WPARAM wp,LPARAM){
     if(HIWORD(wp)==BN_SETFOCUS)describe(w,id);
     else if(id==IDC_NESTED || setting(id))enableChecks(w);
     else if(id==IDC_ALL_ON || id==IDC_ALL_OFF || id==IDC_DEFAULTS){
-        eachSetting([&](auto& s){if(id==IDC_DEFAULTS || s.id>=IDC_AHEAD)CheckDlgButton(w,s.id,id!=IDC_ALL_OFF);});
-        if(id==IDC_DEFAULTS){
+        eachSetting([&](auto& s){if(id==IDC_DEFAULTS)CheckDlgButton(w,s.id,s.usual);else if(s.id>=IDC_VERTICES && s.id<=IDC_TAGS)CheckDlgButton(w,s.id,id==IDC_ALL_ON);});
+        if(id!=IDC_DEFAULTS)CheckDlgButton(w,IDC_NESTED,id==IDC_ALL_ON); // the buttons are for all that stands below them
+        else{
             CheckDlgButton(w,IDC_NESTED,TRUE);
             SetDlgItemTextW(w,IDC_LIMIT_MB,L"");
             guessAgain=true;

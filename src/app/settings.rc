@@ -2,65 +2,69 @@
 #include <windows.h>
 #include "settings.h"
 
-IDD_SETTINGS DIALOGEX 0, 0, 510, 304
+IDD_SETTINGS DIALOGEX 0, 0, 510, 328
 STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "DirectPreview の設定"
 FONT 9, "Yu Gothic UI"
 BEGIN
-    GROUPBOX "プレビュー設定", -1, 8, 6, 244, 88
+    GROUPBOX "プレビュー", -1, 8, 6, 244, 60
     AUTOCHECKBOX "プレビューを Direct3D 11 で表示する", IDC_DIRECT, 18, 19, 226, 12, WS_GROUP | WS_TABSTOP | BS_NOTIFY
-    AUTOCHECKBOX "図形を GPU で描画する", IDC_FIGURES, 30, 33, 214, 12, WS_TABSTOP | BS_NOTIFY
-    AUTOCHECKBOX "枠線のみの図形も GPU で描画する", IDC_STROKES, 42, 47, 202, 12, WS_TABSTOP | BS_NOTIFY
-    AUTOCHECKBOX "文字を GPU で描画する", IDC_TEXTS, 30, 61, 214, 12, WS_TABSTOP | BS_NOTIFY
-    AUTOCHECKBOX "先行描画を 1 フレームまでにする", IDC_PACE, 30, 75, 214, 12, WS_TABSTOP | BS_NOTIFY
+    AUTOCHECKBOX "先行描画を 1 フレームまでにする", IDC_PACE, 30, 33, 214, 12, WS_TABSTOP | BS_NOTIFY
+    AUTOCHECKBOX "表示時刻までロック解除して待機", IDC_YIELD, 18, 47, 226, 12, WS_TABSTOP | BS_NOTIFY
 
-    GROUPBOX "シーン設定", -1, 8, 100, 244, 64
-    AUTOCHECKBOX "シーンの映像を GPU から直接渡す", IDC_NESTED, 18, 113, 226, 12, WS_GROUP | WS_TABSTOP
-    LTEXT "VRAM の上限", -1, 30, 131, 46, 10
-    EDITTEXT IDC_LIMIT_MB, 78, 129, 42, 13, ES_NUMBER | ES_RIGHT | ES_AUTOHSCROLL
-    LTEXT "MiB　空欄は専用 VRAM 25%", -1, 125, 131, 122, 10
-    LTEXT "停止中の編集画面と書き出しにも使用。", IDC_NESTED_NOTE, 18, 148, 228, 10
+    GROUPBOX "書き出し", -1, 8, 72, 244, 44
+    AUTOCHECKBOX "書き出しにも高速化を適用する", IDC_EXPORT, 18, 84, 226, 12, WS_GROUP | WS_TABSTOP | BS_NOTIFY
+    LTEXT "右の枠の上から 6 項目を書き出しでも使用。", -1, 30, 99, 218, 10
 
-    GROUPBOX "前回の再生", -1, 8, 170, 244, 62
-    LTEXT "", IDC_RESULT, 18, 182, 228, 47
+    GROUPBOX "前回の再生", -1, 8, 122, 244, 62
+    LTEXT "", IDC_RESULT, 18, 134, 228, 47
 
-    GROUPBOX "オプション", -1, 258, 6, 244, 226
-    LTEXT "プレビュー中のみ", -1, 268, 18, 120, 10
-    PUSHBUTTON "すべて選ぶ", IDC_ALL_ON, 396, 15, 48, 14, WS_GROUP
-    PUSHBUTTON "すべて外す", IDC_ALL_OFF, 448, 15, 48, 14
-    AUTOCHECKBOX "動画の次フレームを先行して読み込む", IDC_AHEAD, 268, 31, 228, 12, WS_GROUP | WS_TABSTOP | BS_NOTIFY
-    AUTOCHECKBOX "大きな画像用のメモリーの再利用", IDC_BLOCKS, 268, 44, 228, 12, WS_TABSTOP | BS_NOTIFY
-    AUTOCHECKBOX "テクスチャのビューの再利用", IDC_VIEWS, 268, 57, 228, 12, WS_TABSTOP | BS_NOTIFY
-    AUTOCHECKBOX "表示時刻までロック解除して待機", IDC_YIELD, 268, 70, 228, 12, WS_TABSTOP | BS_NOTIFY
-    LTEXT "その他", -1, 268, 87, 228, 10
-    AUTOCHECKBOX "頂点バッファの書き換え待機を省略", IDC_VERTICES, 268, 98, 228, 12, WS_TABSTOP | BS_NOTIFY
-    AUTOCHECKBOX "VRAM リソースキャッシュを必要時に広げる", IDC_ROOM, 268, 110, 228, 12, WS_TABSTOP | BS_NOTIFY
-    AUTOCHECKBOX "解析済みのスクリプトの再利用", IDC_SCRIPTS, 268, 122, 228, 12, WS_TABSTOP | BS_NOTIFY
-    AUTOCHECKBOX "スクリプトのシェーダーによる画像コピーを省略", IDC_SOURCES, 268, 134, 228, 12, WS_TABSTOP | BS_NOTIFY
-    AUTOCHECKBOX "合成モードのコピーを描画範囲に制限", IDC_PARTS, 268, 146, 228, 12, WS_TABSTOP | BS_NOTIFY
-    AUTOCHECKBOX "画像ファイルのコピーを書き込み時まで省略", IDC_SHARES, 268, 158, 228, 12, WS_TABSTOP | BS_NOTIFY
-    AUTOCHECKBOX "分割した画像のコピー省略", IDC_LEND, 280, 170, 216, 12, WS_TABSTOP | BS_NOTIFY
-    AUTOCHECKBOX "読み込んだ動画のコピー省略", IDC_READS, 268, 182, 228, 12, WS_TABSTOP | BS_NOTIFY
-    AUTOCHECKBOX "同一静止画の使用量を 1 回だけ数える", IDC_STILLS, 268, 194, 228, 12, WS_TABSTOP | BS_NOTIFY
-    AUTOCHECKBOX "モデルの頂点を GPU に残す", IDC_MODELS, 268, 206, 228, 12, WS_TABSTOP | BS_NOTIFY
-    AUTOCHECKBOX "制御文字を高速化", IDC_TAGS, 268, 218, 228, 12, WS_TABSTOP | BS_NOTIFY
+    GROUPBOX "項目の説明", -1, 8, 190, 244, 108
+    LTEXT "", IDC_HINT, 18, 202, 228, 88, SS_NOPREFIX
 
-    GROUPBOX "項目の説明", -1, 8, 238, 494, 40
-    LTEXT "", IDC_HINT, 18, 247, 476, 29, SS_NOPREFIX
+    GROUPBOX "プレビュー・書き出し", -1, 258, 6, 244, 292
+    LTEXT "書き出しでは、左の設定がオンのときだけ動作", -1, 268, 18, 228, 10
+    AUTOCHECKBOX "図形を GPU で描画する", IDC_FIGURES, 268, 29, 228, 12, WS_GROUP | WS_TABSTOP | BS_NOTIFY
+    AUTOCHECKBOX "枠線のみの図形も GPU で描画する", IDC_STROKES, 280, 41, 216, 12, WS_TABSTOP | BS_NOTIFY
+    AUTOCHECKBOX "文字を GPU で描画する", IDC_TEXTS, 268, 53, 228, 12, WS_TABSTOP | BS_NOTIFY
+    AUTOCHECKBOX "動画の次フレームを先行して読み込む", IDC_AHEAD, 268, 65, 228, 12, WS_TABSTOP | BS_NOTIFY
+    AUTOCHECKBOX "大きな画像用のメモリーの再利用", IDC_BLOCKS, 268, 77, 228, 12, WS_TABSTOP | BS_NOTIFY
+    AUTOCHECKBOX "テクスチャのビューの再利用", IDC_VIEWS, 268, 89, 228, 12, WS_TABSTOP | BS_NOTIFY
 
-    PUSHBUTTON "初期設定に戻す", IDC_DEFAULTS, 8, 283, 70, 16, WS_GROUP
-    DEFPUSHBUTTON "OK", IDOK, 386, 283, 56, 16
-    PUSHBUTTON "キャンセル", IDCANCEL, 446, 283, 56, 16
+    LTEXT "常に動作", -1, 268, 111, 120, 10
+    PUSHBUTTON "すべて選ぶ", IDC_ALL_ON, 396, 107, 48, 14, WS_GROUP
+    PUSHBUTTON "すべて外す", IDC_ALL_OFF, 448, 107, 48, 14
+    AUTOCHECKBOX "シーンの映像を GPU から直接渡す", IDC_NESTED, 268, 123, 228, 12, WS_GROUP | WS_TABSTOP
+    LTEXT "VRAM の上限", -1, 280, 138, 46, 10
+    EDITTEXT IDC_LIMIT_MB, 328, 136, 42, 13, ES_NUMBER | ES_RIGHT | ES_AUTOHSCROLL
+    LTEXT "MiB　空欄は専用 VRAM 25%", -1, 375, 138, 122, 10
+    LTEXT "停止中の編集画面にも使用。", IDC_NESTED_NOTE, 280, 151, 216, 10
+    AUTOCHECKBOX "頂点バッファの書き換え待機を省略", IDC_VERTICES, 268, 162, 228, 12, WS_TABSTOP | BS_NOTIFY
+    AUTOCHECKBOX "VRAM リソースキャッシュを必要時に広げる", IDC_ROOM, 268, 174, 228, 12, WS_TABSTOP | BS_NOTIFY
+    AUTOCHECKBOX "解析済みのスクリプトの再利用", IDC_SCRIPTS, 268, 186, 228, 12, WS_TABSTOP | BS_NOTIFY
+    AUTOCHECKBOX "スクリプトのシェーダーによる画像コピーを省略", IDC_SOURCES, 268, 198, 228, 12, WS_TABSTOP | BS_NOTIFY
+    AUTOCHECKBOX "合成モードのコピーを描画範囲に制限", IDC_PARTS, 268, 210, 228, 12, WS_TABSTOP | BS_NOTIFY
+    AUTOCHECKBOX "画像ファイルのコピーを書き込み時まで省略", IDC_SHARES, 268, 222, 228, 12, WS_TABSTOP | BS_NOTIFY
+    AUTOCHECKBOX "分割した画像のコピー省略", IDC_LEND, 280, 234, 216, 12, WS_TABSTOP | BS_NOTIFY
+    AUTOCHECKBOX "読み込んだ動画のコピー省略", IDC_READS, 268, 246, 228, 12, WS_TABSTOP | BS_NOTIFY
+    AUTOCHECKBOX "同一静止画の使用量を 1 回だけ数える", IDC_STILLS, 268, 258, 228, 12, WS_TABSTOP | BS_NOTIFY
+    AUTOCHECKBOX "モデルの頂点を GPU に残す", IDC_MODELS, 268, 270, 228, 12, WS_TABSTOP | BS_NOTIFY
+    AUTOCHECKBOX "制御文字を高速化", IDC_TAGS, 268, 282, 228, 12, WS_TABSTOP | BS_NOTIFY
+
+    PUSHBUTTON "初期設定に戻す", IDC_DEFAULTS, 8, 306, 70, 16, WS_GROUP
+    DEFPUSHBUTTON "OK", IDOK, 386, 306, 56, 16
+    PUSHBUTTON "キャンセル", IDCANCEL, 446, 306, 56, 16
 END
 
 // マウスを重ねたときの説明
 STRINGTABLE
 BEGIN
-    IDC_DIRECT L"描画した映像を CPU に読み戻さず GPU から直接表示。オフにすると AviUtl2 標準の表示に戻り、下の 4 項目も無効になる"
-    IDC_FIGURES L"円や多角形などを Direct2D ではなくコンピュートシェーダーで描画。プレビュー時のGPU負荷が上昇し、標準描画とは輪郭の滑らかさが若干異なるが、編集画面・書き出しは標準のまま"
+    IDC_DIRECT L"描画した映像を CPU に読み戻さず GPU から直接表示。オフにすると AviUtl2 標準の表示に戻り、図形と文字の GPU 描画、先行描画の制限、書き出しへの適用も無効になる"
+    IDC_FIGURES L"円や多角形などを Direct2D ではなくコンピュートシェーダーで描画。プレビュー時のGPU負荷が上昇し、標準描画とは輪郭の滑らかさが若干異なるが、編集画面は標準のまま"
     IDC_STROKES L"ライン幅を指定した図形もコンピュートシェーダーで描画"
-    IDC_TEXTS L"文字を Direct2D ではなく GPU シェーダーで描画。プレビュー時のGPU負荷が上昇し、標準描画とは輪郭の滑らかさが若干異なるが、編集画面・書き出しは標準のまま"
+    IDC_TEXTS L"文字を Direct2D ではなく GPU シェーダーで描画。プレビュー時のGPU負荷が上昇し、標準描画とは輪郭の滑らかさが若干異なるが、編集画面は標準のまま"
     IDC_PACE L"GPU 処理が追いつかないプロジェクトで描画が先行しすぎて表示が止まるのを防止"
+    IDC_EXPORT L"図形と文字の GPU 描画など、再生中だけの高速化を書き出しでも使用。すべての出力プラグインが対象で、図形と文字の輪郭の滑らかさが標準の書き出しと若干異なる"
     IDC_AHEAD L"動画フレームの読み込み待機を削減。同時表示中の動画 3 フレーム分が ImageCacheSize を超える場合は動作しない"
     IDC_BLOCKS L"1 MiB 以上のメモリを OS に返さず再利用する。再生中のメモリ使用量が最大 128 MiB 増加"
     IDC_VIEWS L"描画用テクスチャのビューを再生成せず使い回す。再生停止時に解放"

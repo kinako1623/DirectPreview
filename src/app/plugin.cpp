@@ -55,7 +55,8 @@ void onState(void*) {
     std::lock_guard lock(turning);
     if(gone)return; // the host drops what get_edit_state() reads before it ends this thread
     const auto state=editor->get_edit_state();
-    if(state!=EDIT_HANDLE::EDIT_STATE_PLAY)return finish(state==EDIT_HANDLE::EDIT_STATE_EDIT);
+    const bool saving=state==EDIT_HANDLE::EDIT_STATE_SAVE && exports;
+    if(state!=EDIT_HANDLE::EDIT_STATE_PLAY && !saving)return finish(state==EDIT_HANDLE::EDIT_STATE_EDIT);
     BENCH(if(!measure::csv.empty())measure::start(info.rate>0?1000.*info.scale/info.rate:0);)
     for(const auto part:features())if(part->turn)part->turn(true,false);
     watching=true;

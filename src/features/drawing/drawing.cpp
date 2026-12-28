@@ -30,7 +30,7 @@ std::atomic<bool> gpuFigures{false},gpuStrokes{true};
 FigureBuffer** drawFigure(Figure* shape,FigureBuffer** out,void* scene,UINT w,UINT h,
                           const float* rgba,float line,BYTE rounded,UINT format){
     auto usual=[&]{return original::drawFigure(shape,out,scene,w,h,rgba,line,rounded,format);};
-    if(_ReturnAddress()!=drawnByLoader() || !watching || !direct || !shape || !out || !rgba ||
+    if(_ReturnAddress()!=drawnByLoader() || !ours() || !direct || !shape || !out || !rgba ||
        !w || !h || w>16384 || h>16384 || format || shape->kind()==1)return usual();
     const auto service=gpu::service();
     if(!service || service->format()!=DXGI_FORMAT_R16G16B16A16_FLOAT)return usual();
@@ -58,7 +58,7 @@ FigureBuffer** drawFigure(Figure* shape,FigureBuffer** out,void* scene,UINT w,UI
                 *out=newBuffer(w,h,DXGI_FORMAT_R16G16B16A16_FLOAT);
                 return (*out)->texture();
             };
-            const bool painted=watching && painting.figures.paint(dc,outline.data,allocate);
+            const bool painted=ours() && painting.figures.paint(dc,outline.data,allocate);
             // Without a texture there is nothing to hand back. Let the host draw it and handle the
             // shortage. Only the empty holder (136 bytes) is lost.
             if(painted && !(*out)->texture())*out=nullptr;
@@ -70,7 +70,7 @@ FigureBuffer** drawFigure(Figure* shape,FigureBuffer** out,void* scene,UINT w,UI
     }
     auto result=usual();
     std::lock_guard lock(figureGate);
-    if(watching)++painting.counts.draws;
+    if(ours())++painting.counts.draws;
     return result;
 }
 Setting settings[]{
@@ -102,7 +102,7 @@ struct TextPass {
         guard->Enter();
         lock.lock();
         attach::createPath(factory);
-        if(watching && painting.texts.begin(out->texture()))textPass=this;
+        if(ours() && painting.texts.begin(out->texture()))textPass=this;
     }
     void open(){
         if(native)return;
@@ -124,7 +124,7 @@ struct TextPass {
 void renderText(Text* text,FigureBuffer* out){
     const auto site=_ReturnAddress();
     // All three callers have just cleared the picture: a text, one split into characters and a script.
-    if((site!=whole() && site!=split() && site!=byScript()) || !gpuTexts || !watching || !direct ||
+    if((site!=whole() && site!=split() && site!=byScript()) || !gpuTexts || !ours() || !direct ||
        !out->texture() || !text->length())return original::renderText(text,out);
     {
         TextPass pass(out);

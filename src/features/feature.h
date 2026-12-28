@@ -18,7 +18,8 @@ struct Setting {
     Switch switches[2];
     bool(*found)();     // the host has the code as we know it and nobody else changed it
     int parent=0;       // works only together with this one, which comes before it
-    bool chosen=true;
+    bool usual=true;    // whether it is on at first
+    bool chosen=usual;
 };
 struct Feature {
     bool(*add)(avihook::Group&,const nsb::Image&)=nullptr;

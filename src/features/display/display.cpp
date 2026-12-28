@@ -321,6 +321,7 @@ uintptr_t displayFrame(Panel* target,Shown* image) {
 Setting settings[]{
     {IDC_DIRECT,L"Direct3D",{{"direct",&direct}},[]{return added;}},
     {IDC_PACE,L"Pace",{{"pace",&pace}},[]{return added;},IDC_DIRECT},
+    {IDC_EXPORT,L"Export",{{"export",&exports}},[]{return added;},IDC_DIRECT,false}, // the video would not look quite the same
 };
 // A playback starts, on the UI thread and before the host orders a picture for it. If nobody has told of the end of the one
 // before, that one ends here.
