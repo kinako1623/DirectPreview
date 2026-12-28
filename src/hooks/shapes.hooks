@@ -1,0 +1,10 @@
+part shapes : gpu
+hook FigureBuffer** drawFigure(Figure* shape, FigureBuffer** out, void* scene, UINT w, UINT h, const float* rgba, float line, BYTE rounded, UINT format) = 0x29bad0
+call ID2D1PathGeometry** makePath(Path* path, ID2D1PathGeometry** out, float x, float y, float w, float h) = 0x29ce30
+sure place drawnByLoader = 0x29b9cf
+sure check 0x29b930
+struct Figure
+    Path* path = 0x20 in 0x29bad0#1
+    UINT kind = 0x48 in 0x29bad0
+struct Path
+    float scale = 0x10 in 0x29bad0#2

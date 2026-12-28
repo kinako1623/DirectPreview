@@ -194,6 +194,8 @@ inline std::string similarPattern(const nsb::Image& image,std::initializer_list<
 // uses that offset in more than one structure, the third number picks one of these instructions, counted from 1.
 template<uint32_t function,uint32_t offset,uint32_t which=0> struct See {};
 
+template<class T> T& member(const void* object,uint32_t at){return *reinterpret_cast<T*>(reinterpret_cast<uintptr_t>(object)+at);}
+
 template<class Known> class Build {
     static constexpr size_t functionCount=std::size(Known::functions),placeCount=std::size(Known::places),
         memberCount=std::size(Known::members);
@@ -333,6 +335,11 @@ public:
         static_assert(i<placeCount,"Run resolve.py");
         return base+found[i];
     }
+    // A function of the host to call: Call<0x28bec0,void(Player* player)> order; order(player);
+    template<uint32_t name,class> struct Call;
+    template<uint32_t name,class Result,class... Args> struct Call<name,Result(Args...)> {
+        Result operator()(Args... args) const {return reinterpret_cast<Result(*)(Args...)>(const_cast<uint8_t*>(at<name>()))(args...);}
+    };
     static uint32_t rva(uint32_t name){const auto i=indexOf(name);return i<placeCount?found[i]:0;}
     static Match match(uint32_t name){const auto i=indexOf(name);return i<placeCount && found[i]?matches[holders[i]]:Match::none;}
     static std::vector<uint32_t> functions(Match how) {

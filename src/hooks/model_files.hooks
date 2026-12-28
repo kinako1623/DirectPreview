@@ -1,0 +1,7 @@
+part models : gpu, contexts
+sure hook void getModel(void* cache, std::shared_ptr<void>* out, void* key, void* loader) = 0x24c60
+sure hook void drawModel(const void* model, void* context) = 0x1e7090
+sure hook void output(Context* context, void* target, void* picture) = 0x294300
+sure place drawsModel = 0x1624d9
+sure place drawCode = 0x1e7090
+sure check 0x1623a0

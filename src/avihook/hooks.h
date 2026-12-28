@@ -119,6 +119,7 @@ private:
     }
 
 public:
+    bool empty() const {return items.empty();}
     void enable() {
         if(active || items.empty()) throw std::logic_error("No pending group");
         try {

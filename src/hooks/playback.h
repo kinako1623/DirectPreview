@@ -1,24 +1,32 @@
 #pragma once
 #include "state.h"
 namespace {
-using Shader=host::Layout<See<0x1f0da0,0xb0>>; // of the color pass, in the service
-using Worker=host::Layout<See<0x29a590,0x220>>;
 double tscHz=0;
 uint64_t threadCycles(){
     ULONG64 c{};
     QueryThreadCycleTime(GetCurrentThread(),&c);
     return c;
 }
+}
+namespace measure {
 // Benchmark only: cycles the render thread spent computing versus the task's wall time.
 // The gap is waiting, mostly for the GPU or for room in the playback buffer.
+struct VideoTask {
+    void* table;
+    Worker* worker;
+    int kind,scene,number;
+    unsigned char reserved[60];
+    void** callback; // only the standard player's task has this one
+};
+static_assert(offsetof(VideoTask,callback)==0x58);
 void renderTask(VideoTask* task){
     if(!watching || !direct || task->kind!=3 || task->number<0 ||
-       task->table!=host::at<0x4beb10>() || !task->callback || *task->callback!=host::at<0x4be298>() ||
-       task->number<*reinterpret_cast<const int*>(task->worker+Worker::at<0x220>()))
-        return renderOriginal(task);
+       task->table!=videoTasks() || !task->callback || *task->callback!=playerTask() ||
+       task->number<task->worker->first())
+        return original::renderTask(task);
     const auto start=Clock::now();
     const auto c0=threadCycles();
-    renderOriginal(task);
+    original::renderTask(task);
     const auto cycles=threadCycles()-c0;
     std::lock_guard lock(gate);
     ++stats.tasks;
@@ -26,8 +34,9 @@ void renderTask(VideoTask* task){
     stats.taskCycles+=cycles;
     stats.taskMs+=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
 }
-using Shown=host::Layout<See<0x830e0,0x28>>;
-Picture& shownPicture(void* image){return *reinterpret_cast<Picture*>(static_cast<BYTE*>(image)+Shown::at<0x28>());}
+}
+namespace display {
+Picture& shownPicture(void* image){return static_cast<Shown*>(image)->picture();}
 bool matchesPicture(void* image,UINT w,UINT h){
     const auto& p=shownPicture(image);
     return p.w()==w && p.h()==h && p.stride()>=w*4 && p.format()==DXGI_FORMAT_R8G8B8A8_UNORM && p.data();
@@ -65,7 +74,7 @@ struct alignas(32) ColorTarget {
         auto& t=*this;
         t->service()=service;t->format()=DXGI_FORMAT_R8G8B8A8_UNORM;t->samples()=1;
     }
-    ~ColorTarget(){reinterpret_cast<void(*)(void*)>(const_cast<uint8_t*>(host::at<0x1f2880>()))(memory);}
+    ~ColorTarget(){dropColorTarget(memory);}
 };
 std::optional<ColorTarget> color;
 // Benchmark only, off by default: GPU time of the color pass and the copy or scale into the queue. With these
@@ -137,11 +146,11 @@ bool send(void* out,Target* src) {
     // The color pass and queue copy share one immediate context, so the next pass can reuse the target.
     if(!color || (*color)->service()!=src->service() || (*color)->w()!=w || (*color)->h()!=h){
         auto& buffer=color.emplace(src->service());
-        reinterpret_cast<void(*)(void*,UINT,UINT)>(host::at<0x1f2a70>())(buffer.memory,w,h);
+        makeColorTarget(buffer.memory,w,h);
         if(!buffer->texture()){color.reset();if(gpuClock)gpuClock->end();*frame={};return false;}
     }
-    auto shader=*static_cast<unsigned char**>(out)+Shader::at<0xb0>();
-    reinterpret_cast<void(*)(void*,void*,ID3D11ShaderResourceView*,int)>(host::at<0x1f21f0>())(shader,color->memory,original.Get(),0);
+    const auto shader=&(*static_cast<ColorService**>(out))->shader();
+    convertColor(shader,color->memory,original.Get(),0);
     const bool pushed=queue.push(frame,out,(*color)->texture());
     if(gpuClock)gpuClock->end();
     if(!pushed)return false;
@@ -158,21 +167,17 @@ bool send(void* out,Target* src) {
 // Stay one frame ahead: waiting for every frame would keep the CPU and the GPU from working at the same time.
 std::atomic<bool> pace{true};
 // The host reads a picture under its playback lock, which the UI thread needs as well, so wait once it is released.
-using QueuePicture=void(*)(void*,int,Target*);
-QueuePicture queueOriginal{};
 preview::Mark earlier; // of the render thread
-using Playback=host::Layout<See<0x28ba70,0x370>,See<0x28ba70,0x3a9>>;
 bool shownAgain=false; // of the render thread: the host keeps these pictures for the next round, so it needs their pixels
-void queuePicture(void* self,int number,Target* src){
-    const auto player=*static_cast<BYTE**>(self);
-    playerKind=field<int>(player,Playback::at<0x370>());
-    shownAgain=field<BYTE>(player,Playback::at<0x3a9>());
-    queueOriginal(self,number,src);
+void queuePicture(Player** self,int number,Target* src){
+    playerKind=(*self)->kind();
+    shownAgain=(*self)->again();
+    original::queuePicture(self,number,src);
     std::exchange(earlier,{}).wait();
 }
 int frameNumber(const void* image){int n;memcpy(&n,static_cast<const BYTE*>(image)-8,sizeof n);return n;} // for the benchmark
 uintptr_t readFrame(void* out,Target* src) {
-    if(_ReturnAddress()!=host::at<0x28ba35>() || !src)return readOriginal(out,src);
+    if(_ReturnAddress()!=readForPlayback() || !src)return original::readFrame(out,src);
     auto start=Clock::now();
     const auto c0=threadCycles();
     const int number=preview::timeline.on?frameNumber(out):-1;
@@ -193,7 +198,7 @@ uintptr_t readFrame(void* out,Target* src) {
             if(!gpu)preload=false;
         }
     }
-    uintptr_t ret=gpu?0:readOriginal(out,src);
+    uintptr_t ret=gpu?0:original::readFrame(out,src);
     preview::timeline.add("read_end",number,gpu);
 #ifdef PREVIEW_PIXEL_CHECK
     if(bench.verify && !gpu && matchesPicture(out,src->w(),src->h())){
@@ -219,9 +224,9 @@ uintptr_t readFrame(void* out,Target* src) {
     else stats.bytes+=uint64_t(src->w())*src->h()*4;
     return ret;
 }
-uintptr_t displayFrame(void* target,void* image) {
+uintptr_t displayFrame(Panel* target,Shown* image) {
     auto site=_ReturnAddress();
-    if(site!=host::at<0x89d80>() && site!=host::at<0x8fd41>())return displayOriginal(target,image);
+    if(site!=shownByPlayer() && site!=shownByScene())return original::displayFrame(target,image);
     bool queued=false,shown=false;
     MappedPicture fallback;
     const int number=preview::timeline.on?frameNumber(image):-1;
@@ -266,7 +271,7 @@ uintptr_t displayFrame(void* target,void* image) {
         if(!shown && screen.child && !(queued && ready && !failed))screen.hide();
     }
     uintptr_t ret=0;
-    if(fallback.staging || !queued)ret=displayOriginal(target,image);
+    if(fallback.staging || !queued)ret=original::displayFrame(target,image);
     preview::timeline.add("show_end",number,shown);
     if(watching && (!queued || shown || fallback.staging)){
         std::lock_guard lock(gate);

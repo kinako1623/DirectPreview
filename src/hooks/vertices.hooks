@@ -1,0 +1,8 @@
+part vertices : gpu
+sure hook void sendPositions(Vertices* v) = 0x206920
+sure hook void sendNormals(Vertices* v) = 0x139c70
+struct Vertices
+    ID3D11Buffer* buffer = 0x0
+    UINT count = 0x8 in 0x206920
+    UINT stride = 0xc
+    const void* data = 0x18 in 0x206920

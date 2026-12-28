@@ -31,33 +31,33 @@ void loadBench(){
         else if(key=="commands")bench.commands=on;
         else if(key=="counts")bench.counts=on;
         else if(key=="trace")bench.trace=on;
-        else if(key=="wait")setWait(on);
+        else if(key=="wait")player::setWait(on);
         else if(key=="figures")gpuFigures=on;
         else if(key=="texts")gpuTexts=on;
-        else if(key=="patterns")sharedPatterns=on;
-        else if(key=="tags")ownTags=on;
-        else if(key=="outlines")directOutlines=on;
-        else if(key=="ahead")readAhead=on;
-        else if(key=="blocks")reuseBlocks=on;
-        else if(key=="stills")countOnce=on;
-        else if(key=="models")keepModels=on;
-        else if(key=="parts")copyParts=on;
-        else if(key=="shares")shareStills=on;
+        else if(key=="patterns")patterns::sharedPatterns=on;
+        else if(key=="tags")tags::ownTags=on;
+        else if(key=="outlines")texts::directOutlines=on;
+        else if(key=="ahead")movies::readAhead=on;
+        else if(key=="blocks")blocks::reuseBlocks=on;
+        else if(key=="stills")stills::countOnce=on;
+        else if(key=="models")models::keepModels=on;
+        else if(key=="parts")drawing::copyParts=on;
+        else if(key=="shares")buffers::shareStills=on;
         else if(key=="views")keepViews=on;
-        else if(key=="pace")pace=on;
-        else if(key=="vertices")freshVertices=on;
-        else if(key=="room")keepRoom=on;
-        else if(key=="lend")lendCopies=on;
-        else if(key=="reads")tradeReads=on;
+        else if(key=="pace")display::pace=on;
+        else if(key=="vertices")vertices::freshVertices=on;
+        else if(key=="room")buffers::keepRoom=on;
+        else if(key=="lend")lending::lendCopies=on;
+        else if(key=="reads")reads::tradeReads=on;
         else if(key=="strokes")gpuStrokes=on;
-        else if(key=="sources")tradeSources=on;
+        else if(key=="sources")shaders::tradeSources=on;
         else if(key=="scripts")scriptsJit::on=scriptsLua::on=on;
 #ifdef PREVIEW_PIXEL_CHECK
         else if(key=="verify")bench.verify=on;
 #endif
     }
 }
-bool viewsReady=false,scriptsReady=false;
+bool scriptsReady=false;
 void onState(void*) {
     const auto state=editor->get_edit_state();
     const bool playing=state==EDIT_HANDLE::EDIT_STATE_PLAY;
@@ -69,9 +69,9 @@ void onState(void*) {
     if(playing && bench.trace)preview::timeline.start();
     if(playing && (bench.commands || bench.counts))preview::commands.start(hostContext(),bench.counts,tscHz);
     watching=playing;
-    preview::views.on=playing && keepViews && viewsReady;
-    roomy=keepRoom && createOriginal && state!=EDIT_HANDLE::EDIT_STATE_EDIT;
-    if(!roomy)usualRoom();
+    preview::views.on=playing && keepViews && buffers::added;
+    buffers::roomy=buffers::keepRoom && buffers::added && state!=EDIT_HANDLE::EDIT_STATE_EDIT;
+    if(!buffers::roomy)buffers::usualRoom();
     if(!playing && stats.requests) {
         previous=stats;
         if(!csv.empty()) {
@@ -96,17 +96,17 @@ void onState(void*) {
              <<','<<gpuTexts.load()<<','<<stats.texts<<','<<stats.mixedTexts<<'\n';
         }
     }
-    preview::commands.asker=&cloning;
+    preview::commands.asker=&buffers::cloning;
     if(!playing){
         preview::timeline.save(csv.parent_path()/"trace.csv");
         preview::commands.save(csv.parent_path()/"commands.csv");
         preview::views.clear();
         painter={};textPainter={};
-        {std::lock_guard hold(movies.lock);movies.shown.clear();}
-        {std::lock_guard hold(blocks.lock);blocks.clear();}
-        models.clear(false);
-        gpuClock.reset();
-        screen.close();color.reset();queue.finish();ready=failed=layoutKnown=preload=false;failure=sendFailures=drawFailures=0;stats={};
+        {std::lock_guard hold(movies::asked.lock);movies::asked.shown.clear();}
+        {std::lock_guard hold(blocks::spares.lock);blocks::spares.clear();}
+        models::files.clear(false);
+        display::gpuClock.reset();
+        screen.close();display::color.reset();queue.finish();ready=failed=layoutKnown=preload=false;failure=sendFailures=drawFailures=0;stats={};
     }
 }
 }

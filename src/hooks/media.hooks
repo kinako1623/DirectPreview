@@ -1,0 +1,27 @@
+part movies : contexts
+hook uint64_t preloadMovie(Movie* movie, Context* context, uint64_t c, uint64_t d) = 0x1b9570
+call UINT movieSize(Movie* movie) = 0x1b9930
+call void makeSection(BYTE* section, MovieObject* object, int frame, double time) = 0x2913b0
+check 0x22ad0, 0x1c1690
+struct Movie
+    Pictures* pictures = 0xc0 in 0x1b9570
+struct Pictures
+    Cache cache = 0x1f8 in 0x1b9570
+struct Cache;
+
+part reads : memories, pictures
+hook void convertPicture(Picture* picture, BITMAPINFOHEADER* header, void* data) = 0x1e6320
+place readByPlugin = 0x24b74c
+check 0x24b5b0, 0x22330
+struct Reading
+    BITMAPINFOHEADER header = 0x10 in 0x24b5b0
+
+part blocks
+hook void* alignedAlloc(size_t size, size_t align) = 0x2f98cc
+hook void alignedFree(void* at) = 0x2f98b0
+check 0x2b300
+
+part stills
+hook void loadStill(Stills* cache, void* out, const std::wstring* path, double d) = 0x29090
+struct Stills
+    int64_t used = 0x110 in 0x29090

@@ -15,45 +15,45 @@ struct Option {
     bool chosen=initial;
 };
 Option options[]{
-    {IDC_DIRECT,L"Direct3D",true,{&direct},[]{return readOriginal && displayOriginal;},0,
+    {IDC_DIRECT,L"Direct3D",true,{&direct},[]{return display::added;},0,
         L"描画した映像を CPU に読み戻さず GPU から直接表示。オフにすると AviUtl2 標準の表示に戻り、下の 4 項目も無効になる"},
-    {IDC_FIGURES,L"Figures",true,{&gpuFigures},[]{return drawOriginal!=nullptr;},IDC_DIRECT,
+    {IDC_FIGURES,L"Figures",true,{&gpuFigures},[]{return shapes::added;},IDC_DIRECT,
         L"円や多角形などを Direct2D ではなくコンピュートシェーダーで描画。プレビュー時のGPU負荷が上昇し、標準描画とは輪郭の滑らかさが若干異なるが、編集画面・書き出しは標準のまま"},
-    {IDC_STROKES,L"Strokes",true,{&gpuStrokes},[]{return drawOriginal!=nullptr;},IDC_FIGURES,
+    {IDC_STROKES,L"Strokes",true,{&gpuStrokes},[]{return shapes::added;},IDC_FIGURES,
         L"ライン幅を指定した図形もコンピュートシェーダーで描画"},
-    {IDC_TEXTS,L"Texts",true,{&gpuTexts},[]{return textOriginal!=nullptr;},IDC_DIRECT,
+    {IDC_TEXTS,L"Texts",true,{&gpuTexts},[]{return texts::added;},IDC_DIRECT,
         L"文字を Direct2D ではなく GPU シェーダーで描画。プレビュー時のGPU負荷が上昇し、標準描画とは輪郭の滑らかさが若干異なるが、編集画面・書き出しは標準のまま"},
-    {IDC_PACE,L"Pace",true,{&pace},[]{return true;},IDC_DIRECT,
+    {IDC_PACE,L"Pace",true,{&display::pace},[]{return true;},IDC_DIRECT,
         L"GPU 処理が追いつかないプロジェクトで描画が先行しすぎて表示が止まるのを防止"},
-    {IDC_AHEAD,L"ReadAhead",true,{&readAhead},[]{return preloadOriginal!=nullptr;},0,
+    {IDC_AHEAD,L"ReadAhead",true,{&movies::readAhead},[]{return movies::added;},0,
         L"動画フレームの読み込み待機を削減。同時表示中の動画 3 フレーム分が ImageCacheSize を超える場合は動作しない"},
-    {IDC_BLOCKS,L"ReuseMemory",true,{&reuseBlocks},[]{return allocOriginal!=nullptr;},0,
+    {IDC_BLOCKS,L"ReuseMemory",true,{&blocks::reuseBlocks},[]{return blocks::added;},0,
         L"1 MiB 以上のメモリを OS に返さず再利用する。再生中のメモリ使用量が最大 128 MiB 増加"},
-    {IDC_VIEWS,L"ReuseViews",true,{&keepViews},[]{return viewsReady;},0,
+    {IDC_VIEWS,L"ReuseViews",true,{&keepViews},[]{return buffers::added;},0,
         L"描画用テクスチャのビューを再生成せず使い回す。再生停止時に解放"},
-    {IDC_YIELD,L"YieldWait",true,{&yieldWait},[]{return updateOriginal!=nullptr;},0,
+    {IDC_YIELD,L"YieldWait",true,{&player::yieldWait},[]{return player::added;},0,
         L"次フレームの表示時刻に合わせて画面を更新。待機中も描画スレッドが完成したフレームを受け渡せるようになり、CPU 負荷を下げる。音声を最大約 2 秒分先に渡し、途切れ防止"},
-    {IDC_VERTICES,L"Vertices",true,{&freshVertices},[]{return positionsOriginal!=nullptr;},0,
+    {IDC_VERTICES,L"Vertices",true,{&vertices::freshVertices},[]{return vertices::added;},0,
         L"四角形の描画ごとの GPU 処理待機を省略。オブジェクト数や分割数が多いプロジェクトで効果的"},
-    {IDC_ROOM,L"TextureCache",true,{&keepRoom},[]{return createOriginal!=nullptr;},0,
+    {IDC_ROOM,L"TextureCache",true,{&buffers::keepRoom},[]{return buffers::added;},0,
         L"上限不足でテクスチャの再生成が発生しているときのみ、OS が割り当てる VRAM の半分まで再生・書き出し中の上限を拡張"},
     {IDC_SCRIPTS,L"Scripts",true,{&scriptsJit::on,&scriptsLua::on},[]{return scriptsReady;},0,
         L"設定値のみが異なるスクリプトの再解析を省略し、解析済みの関数に値を渡して実行"},
-    {IDC_SOURCES,L"ShaderSources",true,{&tradeSources},[]{return scriptShaderOriginal!=nullptr;},0,
+    {IDC_SOURCES,L"ShaderSources",true,{&shaders::tradeSources},[]{return shaders::added;},0,
         L"全画素を書き換えるシェーダーにおいて、obj.pixelshader で同一画像を参照しつつ上書きする際、画像全体のコピーを省略"},
-    {IDC_PARTS,L"BlendParts",true,{&copyParts},[]{return objectOriginal!=nullptr;},0,
+    {IDC_PARTS,L"BlendParts",true,{&drawing::copyParts},[]{return drawing::added;},0,
         L"「通常」以外の合成モードで画面全体ではなくオブジェクトが描画される範囲のみをコピー"},
-    {IDC_SHARES,L"SharePictures",true,{&shareStills},[]{return cloneOriginal && sameSize;},0,
+    {IDC_SHARES,L"SharePictures",true,{&buffers::shareStills},[]{return sizes::added;},0,
         L"画像ファイルとシーンの映像を毎フレームコピーせずエフェクトやスクリプトが書き込む直前までコピーを遅延させる"},
-    {IDC_LEND,L"ShareParts",true,{&lendCopies},[]{return makeOriginal!=nullptr;},IDC_SHARES,
+    {IDC_LEND,L"ShareParts",true,{&lending::lendCopies},[]{return lending::added;},IDC_SHARES,
         L"個別オブジェクトの分割時に同じ画像を個数分コピーしないようにする。仮想バッファへの合成時のコピーも抑制"},
-    {IDC_READS,L"MovieReads",true,{&tradeReads},[]{return convertOriginal!=nullptr;},0,
+    {IDC_READS,L"MovieReads",true,{&reads::tradeReads},[]{return reads::added;},0,
         L"入力プラグインから渡されたYUY2・64 ビット形式の画像をコピーせずに受け取る"},
-    {IDC_STILLS,L"CountStills",true,{&countOnce},[]{return stillOriginal!=nullptr;},0,
+    {IDC_STILLS,L"CountStills",true,{&stills::countOnce},[]{return stills::added;},0,
         L"同じ画像を複数箇所で使用しても 1 枚としてカウントし、VramCacheSize の上限超過による GPU への再転送を防止"},
-    {IDC_MODELS,L"Models",true,{&keepModels},[]{return outputOriginal && modelsRight;},0,
+    {IDC_MODELS,L"Models",true,{&models::keepModels},[]{return models::added && models::modelsRight;},0,
         L"モデルファイルの頂点データを毎フレーム作り直さずに使い回す。三角形 10 万個のモデルで最大約 32 MiB のメモリを使用"},
-    {IDC_TAGS,L"Tags",true,{&ownTags,&sharedPatterns},[]{return regexOriginal || searchOriginal;},0,
+    {IDC_TAGS,L"Tags",true,{&tags::ownTags,&patterns::sharedPatterns},[]{return patterns::added || tags::added;},0,
         L"制御文字を検出する正規表現をテキストごとに毎フレーム構築しないようにする"},
 };
 Option* option(int id){
@@ -64,7 +64,7 @@ bool usable(const Option& o){return hooks && o.found();}
 bool active(const Option& o){return o.chosen && usable(o) && (!o.parent || active(*option(o.parent)));}
 void applyOptions(){
     for(const auto& o:options)for(auto flag:o.flags)if(flag)*flag=active(o);
-    setWait(yieldWait);
+    player::setWait(player::yieldWait);
 }
 // Functions that are only similar may not do what we think. While they are in use, the settings file names this pair of
 // host and plugin. If the last run left it there, it did not end properly, and the same pair does not guess again.

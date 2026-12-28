@@ -1,8 +1,7 @@
 #pragma once
 #include "state.h"
-namespace {
-using Text=host::Layout<See<0x1f7fd0,0x1bc>,See<0x1f8cd0,0x118>,See<0x1f9600,0x3a0,1>,See<0x1f9bf0,0x58>,See<0x1f7d80,0x410>>;
-using Drawing=host::Layout<See<0x29bad0,0x158>,See<0x29ce30,0x158>>; // has the Direct2D factory
+#include "texts.hooks.h"
+namespace texts {
 // The host widens every glyph outline with Direct2D on the CPU and opens and flushes a target per text
 // object. While a text is laid out here its outlines go to TextPainter instead. Direct2D opens on the same
 // picture only if something else comes up (emoji, images, strikethrough, a sharp outline) and draws the rest.
@@ -17,8 +16,8 @@ struct TextPass {
     std::unique_lock<std::mutex> lock{figureGate,std::defer_lock};
     bool native=false;
     explicit TextPass(FigureBuffer* target):out(target){
-        canvas.dc=field<ID2D1DeviceContext*>(field<void*>(host::at<0x5c2918>()),Service::at<0x120>());
-        const auto factory=field<ID2D1Factory*>(field<void*>(host::at<0x5c2808>()),Drawing::at<0x158>());
+        canvas.dc=gpu::service()->canvas();
+        const auto factory=drawingService()->factory();
         factory->QueryInterface(IID_PPV_ARGS(&guard));
         // Direct2D's lock first: the UI thread can hold it, but never asks for it under figureGate.
         guard->Enter();
@@ -29,7 +28,7 @@ struct TextPass {
     void open(){
         if(native)return;
         textPainter.flush();
-        reinterpret_cast<Canvas*(*)(Canvas*,FigureBuffer*)>(host::at<0x1ebc40>())(&canvas,out);
+        openCanvas(&canvas,out);
         canvas.dc->SetTarget(canvas.bitmap);
         canvas.dc->BeginDraw();
         native=true;
@@ -43,23 +42,21 @@ struct TextPass {
         guard->Leave();
     }
 };
-using RenderText=void(*)(BYTE*,FigureBuffer*);
-RenderText textOriginal{};
-void renderText(BYTE* text,FigureBuffer* out){
+void renderText(Text* text,FigureBuffer* out){
     const auto site=_ReturnAddress();
     // All three callers have just cleared the picture: a text, one split into characters and a script.
-    if((site!=host::at<0x1bbb07>() && site!=host::at<0x1bca06>() && site!=host::at<0x27a359>()) || !gpuTexts || !watching || !direct ||
-       !out->texture() || !field<int>(text,Text::at<0x1bc>()))return textOriginal(text,out);
+    if((site!=whole() && site!=split() && site!=byScript()) || !gpuTexts || !watching || !direct ||
+       !out->texture() || !text->length())return original::renderText(text,out);
     {
         TextPass pass(out);
         if(textPass){
-            reinterpret_cast<void(*)(BYTE*,Canvas*)>(host::at<0x1f8100>())(text,&pass.canvas);
+            layOut(text,&pass.canvas);
             ++stats.texts;
             stats.mixedTexts+=pass.native;
             return;
         }
     }
-    textOriginal(text,out);
+    original::renderText(text,out);
 }
 D2D1_COLOR_F brushColor(ID2D1Brush* brush){
     if(!brush)return {};
@@ -74,7 +71,7 @@ std::atomic<bool> directOutlines{true};
 using CreatePath=HRESULT(STDMETHODCALLTYPE*)(ID2D1Factory*,ID2D1PathGeometry**);
 CreatePath createPathOriginal{};
 HRESULT STDMETHODCALLTYPE createPath(ID2D1Factory* factory,ID2D1PathGeometry** out){
-    if(_ReturnAddress()!=host::at<0x1f8da6>() || !textPass || textPass->native || !directOutlines)return createPathOriginal(factory,out);
+    if(_ReturnAddress()!=asksForPath() || !textPass || textPass->native || !directOutlines)return createPathOriginal(factory,out);
     *out=&glyphOutline;
     return S_OK;
 }
@@ -87,8 +84,6 @@ void watchOutlines(ID2D1Factory* factory){
     InterlockedExchangePointer(reinterpret_cast<void**>(slot),reinterpret_cast<void*>(createPath));
     VirtualProtect(slot,sizeof *slot,old,&old);
 }
-using DrawOutline=void(*)(Canvas*,ID2D1Geometry*,ID2D1Brush*,float,float,ID2D1Brush*,float,ID2D1StrokeStyle*,const D2D1_MATRIX_3X2_F*);
-DrawOutline outlineOriginal{};
 void drawOutline(Canvas* canvas,ID2D1Geometry* shape,ID2D1Brush* fill,float x,float y,
                  ID2D1Brush* line,float width,ID2D1StrokeStyle* style,const D2D1_MATRIX_3X2_F* transform){
     const bool ours=shape==&glyphOutline;
@@ -106,32 +101,26 @@ void drawOutline(Canvas* canvas,ID2D1Geometry* shape,ID2D1Brush* fill,float x,fl
     }
     preview::ComPtr<ID2D1PathGeometry> real;
     if(ours){
-        if(FAILED(createPathOriginal(field<ID2D1Factory*>(field<void*>(host::at<0x5c2808>()),Drawing::at<0x158>()),&real)) || !glyphOutline.copyTo(real.Get()))return;
+        if(FAILED(createPathOriginal(drawingService()->factory(),&real)) || !glyphOutline.copyTo(real.Get()))return;
         shape=real.Get();
     }
-    outlineOriginal(canvas,shape,fill,x,y,line,width,style,transform);
+    original::drawOutline(canvas,shape,fill,x,y,line,width,style,transform);
 }
-using ColorGlyph=bool(*)(BYTE*,float,float);
-ColorGlyph colorOriginal{};
-bool colorGlyph(BYTE* text,float x,float y){
+bool colorGlyph(Text* text,float x,float y){
     if(textPass && !textPass->native){
-        auto font=reinterpret_cast<IUnknown*(*)(BYTE*)>(host::at<0x1feee0>())(text+(field<void*>(text,Text::at<0x118>())?Text::at<0x118>():Text::at<0x58>()));
+        auto font=fontFace(text->ownFont()?reinterpret_cast<BYTE*>(&text->ownFont()):&text->font());
         preview::ComPtr<IDWriteFontFace2> face;
         if(SUCCEEDED(font->QueryInterface(IID_PPV_ARGS(&face))) && !face->IsColorFont())return false;
         textPass->open();
     }
-    return colorOriginal(text,x,y);
+    return original::colorGlyph(text,x,y);
 }
-using TextImage=void(*)(BYTE*,float,float);
-TextImage imageOriginal{};
-void textImage(BYTE* text,float x,float y){
-    if(textPass && field<void*>(text,Text::at<0x3a0>()))textPass->open();
-    imageOriginal(text,x,y);
+void textImage(Text* text,float x,float y){
+    if(textPass && text->image())textPass->open();
+    original::textImage(text,x,y);
 }
-using StrikeLine=void(*)(BYTE*);
-StrikeLine strikeOriginal{};
-void strikeLine(BYTE* text){
-    if(textPass && field<BYTE>(text,Text::at<0x410>()))textPass->open();
-    strikeOriginal(text);
+void strikeLine(Text* text){
+    if(textPass && text->strike())textPass->open();
+    original::strikeLine(text);
 }
 }

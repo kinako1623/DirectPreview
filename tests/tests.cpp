@@ -789,10 +789,11 @@ template<int phase>struct Blurred:Known{
         return all;
     }();
 };
+using avihook::See;
+template<class... S>using Layout=typename host::Build::template Layout<S...>;
 // A tolerant search may miss something, but whatever it returns has to be right.
 template<int phase>void testGuesses(const nsb::Image& image,int& right,int& lost){
     using avihook::Match;
-    using host::See;
     using Guess=avihook::Build<Blurred<phase>>;
     host::Build::find(image,true);
     Guess::find(image);
@@ -807,18 +808,17 @@ template<int phase>void testGuesses(const nsb::Image& image,int& right,int& lost
         (void)A::template at<0x4c8>();(void)B::template at<0x4c8>();
         assert(!A::sound() || !B::sound() || A::template at<0x4c8>()==B::template at<0x4c8>());
     };
-    same(host::Layout<See<0x28ba70,0x4a8>,See<0x28ba70,0x4e0>>{},typename Guess::template Layout<See<0x28ba70,0x4a8>,See<0x28ba70,0x4e0>>{});
+    same(Layout<See<0x28ba70,0x4a8>,See<0x28ba70,0x4e0>>{},typename Guess::template Layout<See<0x28ba70,0x4a8>,See<0x28ba70,0x4e0>>{});
 }
 // The builds kept next to AviHook: everything has to be found in the ones that are supported. Structures have grown
 // twice in them, so where their members went is known.
 void testBuilds(){
     namespace fs=std::filesystem;
-    using host::See;
     using Build=host::Build;
     using avihook::Match;
-    using Movie=host::Layout<See<0x1b9570,0xc0>>;
-    using Player=host::Layout<See<0x28ba70,0x3a8>,See<0x28ba70,0x4c0>,See<0x28ba70,0x4e0>>;
-    using Mixed=host::Layout<See<0x28ba70,0x3a8>,See<0x28ba70,0x4c0>>;
+    using Movie=Layout<See<0x1b9570,0xc0>>;
+    using Player=Layout<See<0x28ba70,0x3a8>,See<0x28ba70,0x4c0>,See<0x28ba70,0x4e0>>;
+    using Mixed=Layout<See<0x28ba70,0x3a8>,See<0x28ba70,0x4c0>>;
     wchar_t given[1024]{};
     const auto n=GetEnvironmentVariableW(L"AVIHOOK_VERSIONS",given,1024);
     const fs::path versions=n && n<1024?given:L"../../AviHook/versions";
@@ -847,7 +847,7 @@ void testBuilds(){
         assert((Build::match(0x1b9570)==Match::loose)==grown && Movie::sound() && Movie::at<0xc0>()==(grown?0xd0u:0xc0u));
         assert(Player::sound() && Player::at<0x4c8>()==0x4c8);
         if(grown){
-            // If a function is gone, nothing else may take its place, but for the two that install() is sure of.
+            // If a function is gone, nothing else may take its place, but for the two that are declared sure.
             auto edited=image->copy();
             std::vector<uint32_t> starts,sizes;
             for(const auto& f:Known::functions){

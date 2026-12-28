@@ -1,0 +1,31 @@
+#include "state.hooks.h"
+part display : gpu, targets, pictures
+hook uintptr_t readFrame(void* out, Target* src) = 0x1f0c40
+hook uintptr_t displayFrame(Panel* panel, Shown* image) = 0x830e0
+hook void queuePicture(Player** self, int number, Target* src) = 0x28b870
+call void convertColor(void* shader, void* to, ID3D11ShaderResourceView* from, int mode) = 0x1f21f0
+call void makeColorTarget(void* at, UINT w, UINT h) = 0x1f2a70
+call void dropColorTarget(void* at) = 0x1f2880
+place readForPlayback = 0x28ba35
+place shownByPlayer = 0x89d80
+place shownByScene = 0x8fd41
+check 0x28ba30, 0x89d7b, 0x8fd3c, 0x1f0da0, 0x1e6320, 0x28ba70
+struct Player
+    int kind = 0x370 in 0x28ba70
+    bool again = 0x3a9 in 0x28ba70
+struct Panel // Layout::valid() finds out if the window at 0x38 and the box at 0x50 have moved
+    seen 0xb8 in 0x830e0
+    const int* zoom = 0xe0
+    seen 0xe8 in 0x830e0
+struct Shown
+    Picture picture = 0x28 in 0x830e0
+struct ColorService
+    BYTE shader = 0xb0 in 0x1f0da0
+
+part measure // benchmark only
+sure hook void renderTask(VideoTask* task) = 0x29a590
+sure place videoTasks = 0x4beb10
+sure place playerTask = 0x4be298
+struct VideoTask;
+struct Worker
+    int first = 0x220 in 0x29a590

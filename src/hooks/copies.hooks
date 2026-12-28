@@ -1,0 +1,59 @@
+part drawing : gpu, targets, contexts
+hook uint64_t drawObject(Effect* effect, Context* context, BYTE* target, FigureBuffer* picture) = 0x136ca0
+hook FigureBuffer** copyFrame(Target* target, FigureBuffer** out, uint64_t asIs, double d) = 0x1f2b30
+place copiesFrame = 0x1370c8
+struct Effect
+    Values* values = 0x20 in 0x136ca0#1
+struct Values // of an output effect for this frame
+    float matrix = 0x1030 in 0x136ca0
+
+part buffers : gpu // every way to write to a buffer
+hook FigureBuffer** cloneBuffer(FigureBuffer* from, FigureBuffer** out, double d) = 0x1f50a0
+hook uint64_t releaseTexture(Held* at, void* b, double c, double d) = 0x200870
+hook void createTexture(Held* at, const D3D11_TEXTURE2D_DESC* wanted, const void* data, double d) = 0x2006b0
+hook void resourceView(FigureBuffer* b, void* x, void* y, void* z) = 0x1f5510
+hook void targetView(FigureBuffer* b, void* x, void* y, void* z) = 0x1f55f0
+hook void accessView(FigureBuffer* b, void* x, void* y, void* z) = 0x1f56c0
+hook void* getSurface(void* out, FigureBuffer* b, double d) = 0x1ebc40
+hook void copyRegion(FigureBuffer* to, FigureBuffer* from, int x, int y, int w, int h) = 0x1f4fe0
+hook void describeInput(void* effect, void* context, void* a, void* b, FigureBuffer* picture) = 0x237580
+hook FigureBuffer* sourcePicture(void* name, uint64_t a, uint64_t b) = 0x23ca10
+hook FigureBuffer* resultPicture(void* name, uint64_t a, uint64_t b) = 0x23d680
+call void makeTexture(Held* at, const D3D11_TEXTURE2D_DESC* wanted, const void* data, double d) = 0x2006b0 // by way of createTexture()
+call void makeView(FigureBuffer* b, void* x, void* y, void* z) = 0x1f5510 // by way of resourceView()
+data Kept* kept = 0x5c2918
+place clonedStill = 0x291ea
+place clonedTarget = 0x137665
+check 0x29090, 0x137490, 0xd22b0
+struct Kept // in the service: the limit in MiB and the store
+    int limit = 0x20 in 0x200870#1 0x2006b0#3
+    Store store = 0x58 in 0x200870 0x2006b0
+struct Store // of released textures
+    uint64_t limit = 0xa0 in 0xd22b0
+    uint64_t used = 0xa8 in 0xd22b0 0x200870
+struct Held
+    ID3D11Texture2D* texture = 0x0
+    D3D11_TEXTURE2D_DESC desc = 0x8 in 0x200870#9
+
+part sizes : buffers // these make and drop a FigureBuffer of the known size
+sure check 0x1f0c40, 0x1f50a0, 0x1f4850, 0x26dd40
+
+part lending : buffers, drawing
+sure hook FigureBuffer* makeBuffer(FigureBuffer* at, UINT w, UINT h, double d) = 0x1f4780
+sure hook uint64_t drawInto(Effect* effect, void* how, FigureBuffer* target, FigureBuffer* picture, void* shape) = 0x137490
+sure place splitsPicture = 0x1b1b93
+sure check 0x1b11b0, 0x137665
+
+part shaders : sizes
+hook void loadShader(void* shader, const void* code, size_t size) = 0x1f1330
+hook void* findShader(const char* name) = 0x2726d0
+hook int scriptShader(void* lua) = 0x2717a0
+hook ID3D11ShaderResourceView* sourceView(ShaderBuffer* self, void* x, void* y, double d) = 0x26dd40
+call void setTarget(void* service, FigureBuffer* target, void* x, void* y) = 0x1ee000
+data Api* api = 0x5c2f50
+struct ShaderBuffer
+    FigureBuffer* copy = 0x8 in 0x26dd40
+    FigureBuffer* buffer = 0x10 in 0x26dd40
+struct Api // of Lua, for scripts
+    std::add_pointer_t<const char*(void*,int,size_t*)> toString = 0x10 in 0x2717a0#1
+    std::add_pointer_t<int(void*)> count = 0x90 in 0x2717a0

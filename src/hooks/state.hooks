@@ -1,0 +1,58 @@
+// Structures of the host that several parts read.
+#include <d3d11.h>
+#include <d2d1_1.h>
+part targets
+struct Target // what the host draws a frame to
+    void* service = 0x0
+    UINT w = 0x8 in 0x1f0c40
+    UINT h = 0xc in 0x1f0c40
+    UINT format = 0x10
+    UINT samples = 0x14 in 0x1f0c40
+    ID3D11Texture2D* texture = 0x20 in 0x1f0c40#2
+
+part pictures
+struct Picture // decoded, in memory
+    UINT w = 0x0
+    UINT h = 0x4 in 0x1e6320#2
+    UINT stride = 0x8 in 0x1e6320
+    UINT format = 0xc in 0x1e6320
+    void* data = 0x10 in 0x1e6320#1 // the start of a Memory
+
+part memories
+call void resize(Memory* memory, UINT bytes) = 0x2b300
+struct Memory
+    void* data = 0x0
+    UINT capacity = 0x8 in 0x2b300
+    UINT used = 0xc in 0x2b300
+
+part contexts
+check 0x12c6e0
+struct Context // what a filter draws with
+    int frame = 0xc in 0x12c6e0
+    double time = 0x10 in 0x12c6e0#3
+    uint64_t rendering = 0x30
+    MovieObject* object = 0x40 in 0x12c6e0#2
+    BYTE section = 0x50 in 0x12c6e0
+    void* shape = 0x118 in 0x136ca0#1 0x294300
+struct MovieObject
+    int last = 0x54 in 0x1c1690
+
+part gpu
+data Service* service = 0x5c2918
+call void* alloc(size_t size) = 0x2eb4c4
+call FigureBuffer* makeFigureBuffer(void* at, UINT w, UINT h, UINT format) = 0x1f4850
+check 0x1f2b30
+struct Service
+    ID3D11DeviceContext* context = 0x110 in 0x1f2b30
+    ID2D1DeviceContext* canvas = 0x120 in 0x1ebc40
+    UINT format = 0x138 in 0x1f2b30
+struct FigureBuffer
+    void* service = 0x20 in 0x1f4850
+    UINT w = 0x28 in 0x1f4850
+    UINT h = 0x2c in 0x1f4850
+    UINT format = 0x30 in 0x1f4850
+    ID3D11Texture2D* texture = 0x38 in 0x1f4850 0x1f56c0
+    D3D11_TEXTURE2D_DESC desc = 0x40 in 0x1f4850
+    ID3D11RenderTargetView* target = 0x70 in 0x1f4850 0x1f55f0
+    ID3D11ShaderResourceView* resource = 0x78 in 0x1f4850 0x1f5510
+    ID3D11UnorderedAccessView* access = 0x80 in 0x1f4850 0x1f56c0
