@@ -4,7 +4,7 @@
 [![Downloads](https://img.shields.io/github/downloads/kinako1623/DirectPreview/total)](https://github.com/kinako1623/DirectPreview/releases)
 [![License](https://img.shields.io/github/license/kinako1623/DirectPreview)](LICENSE)
 
-[AviUtl2](https://spring-fragrance.mints.ne.jp/aviutl/) のプレビュー再生とシーンの入れ子を高速化するプラグインです。0.17.4 までの名前は PreviewDirect です。
+[AviUtl2](https://spring-fragrance.mints.ne.jp/aviutl/) のプレビュー再生とシーンの入れ子を高速化するプラグインです。
 
 ![設定ウィンドウ](assets/settings.png)
 
