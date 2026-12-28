@@ -11,7 +11,6 @@ EXTERN_C __declspec(dllexport) void RegisterPlugin(HOST_APP_TABLE* host){
     loadSettings();
     startNested(); // before the hooks below: it reads the host as built
     const bool installed=editor && install();
-    markGuesses(true);
     applyOptions();
     if(installed)host->register_event_listener(EVENT_TYPE::CHANGE_EDIT_STATE,nullptr,onState);
     host->register_config_menu(L"PreviewDirect",openSettings);
@@ -23,9 +22,6 @@ EXTERN_C __declspec(dllexport) void UninitializePlugin(){
     scriptsJit::remove();scriptsLua::remove();
     if(hooks && hooks->close()){delete hooks;hooks=nullptr;}
     models.clear(true);
-    if(hooks){
-        HMODULE pin{};
-        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,
-                           reinterpret_cast<LPCWSTR>(&readFrame),&pin);
-    } else {gpuClock.reset();screen.close();color.reset();queue={};painter={};textPainter={};}
+    {std::lock_guard hold(lastRead.lock);lastRead.picture.reset();}
+    if(!hooks){gpuClock.reset();screen.close();color.reset();queue={};painter={};textPainter={};}
 }

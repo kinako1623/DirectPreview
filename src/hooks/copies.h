@@ -1,5 +1,7 @@
 #pragma once
 #include "state.h"
+#include "visibility.h"
+#include "gpu_image.h"
 namespace {
 // The pixel check fills what a partial copy leaves out, so that a read from there shows.
 void markUnset([[maybe_unused]] FigureBuffer* b){
@@ -65,6 +67,21 @@ void ownCopy(FigureBuffer* b){
     shares.leave(old);
     old->Release();
 }
+// The host may have just drawn it. A texture cannot be read while it is still the target.
+void readable(ID3D11Resource* r){
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> target;
+    Microsoft::WRL::ComPtr<ID3D11Resource> drawn;
+    hostContext()->OMGetRenderTargets(1,&target,nullptr);
+    if(target)target->GetResource(&drawn);
+    if(drawn.Get()==r)hostContext()->OMSetRenderTargets(0,nullptr,nullptr);
+}
+// The picture of a nested scene, which every object that shows the scene would copy. See scene_hooks.cpp.
+bool shareScene(ID3D11Texture2D* t){
+    if(!shareStills)return false;
+    readable(t);
+    shares.add(t);
+    return true;
+}
 // In two places the host makes a buffer and at once fills it with CopyResource, on the context that it finds through
 // that buffer. Such a buffer comes with a context of ours that takes this one call instead.
 std::atomic<bool> lendCopies{true};
@@ -80,12 +97,7 @@ void STDMETHODCALLTYPE fill(void*,ID3D11Resource*,ID3D11Resource* from){
         if(a.left<a.right && a.top<a.bottom)context->CopySubresourceRegion(f.buffer->texture(),0,a.left,a.top,0,from,0,&box);
         return;
     }
-    // It is about to be read, and the host has just drawn it.
-    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> target;
-    Microsoft::WRL::ComPtr<ID3D11Resource> drawn;
-    context->OMGetRenderTargets(1,&target,nullptr);
-    if(target)target->GetResource(&drawn);
-    if(drawn.Get()==from)context->OMSetRenderTargets(0,nullptr,nullptr);
+    readable(from);
     f.buffer->texture()=static_cast<ID3D11Texture2D*>(from);
     f.buffer->texture()->GetDesc(&f.buffer->desc());
     shares.add(f.buffer->texture());

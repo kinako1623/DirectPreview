@@ -5,12 +5,9 @@
 #include <wrl/client.h>
 #include <cmath>
 #include <vector>
-#include "visibility.h"
 #include "textures.h"
 #include "paint.h"
 #include "paintBands.h"
-#include "paintClip.h"
-#include "paintBandsClip.h"
 
 namespace preview {
 struct ShapeData {
@@ -111,13 +108,14 @@ struct Stroke final : ID2D1SimplifiedGeometrySink {
 // Every call overwrites the entire output rectangle. No pixels are reused.
 struct FigurePainter {
     static constexpr UINT side=1024;
+    // The band shader reads 128 masks, and 128 limits in tiles of 8 pixels with 8 bits each, up to one past the end.
+    static_assert((side-1)>>3<128 && side/8+1<256);
     Microsoft::WRL::ComPtr<ID3D11Device> device;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext1> immediate;
     Microsoft::WRL::ComPtr<ID3D11Buffer> params;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> target;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> view;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> shader,bandShader;
-    Microsoft::WRL::ComPtr<ID3D11ComputeShader> clipShader,clipBandShader;
     UINT capacity{};
     static constexpr UINT streamBytes=65536;
     bool streaming{};
@@ -138,7 +136,7 @@ struct FigurePainter {
     bool init(ID3D11Device* dev, UINT extent){
         if(device.Get()!=dev){
             *this={};
-            D3D11_BUFFER_DESC cb{sizeof(ShapeData)+128*2*sizeof(UINT)+sizeof(Crop),D3D11_USAGE_DYNAMIC,D3D11_BIND_CONSTANT_BUFFER,D3D11_CPU_ACCESS_WRITE};
+            D3D11_BUFFER_DESC cb{sizeof(ShapeData)+128*2*sizeof(UINT),D3D11_USAGE_DYNAMIC,D3D11_BIND_CONSTANT_BUFFER,D3D11_CPU_ACCESS_WRITE};
             D3D11_FEATURE_DATA_D3D11_OPTIONS opts{};
             streaming=SUCCEEDED(dev->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS,&opts,sizeof opts)) &&
                 opts.ConstantBufferOffsetting && opts.MapNoOverwriteOnDynamicConstantBuffer;
@@ -148,8 +146,6 @@ struct FigurePainter {
             if(FAILED(dc.As(&immediate)) ||
                FAILED(dev->CreateComputeShader(paintCode,sizeof paintCode,nullptr,&shader)) ||
                FAILED(dev->CreateComputeShader(bandCode,sizeof bandCode,nullptr,&bandShader)) ||
-               FAILED(dev->CreateComputeShader(clipCode,sizeof clipCode,nullptr,&clipShader)) ||
-               FAILED(dev->CreateComputeShader(clipBandCode,sizeof clipBandCode,nullptr,&clipBandShader)) ||
                FAILED(dev->CreateBuffer(&cb,nullptr,&params)))return false;
             device=dev;
             Microsoft::WRL::ComPtr<IDXGIDevice> dxgi;
@@ -167,16 +163,9 @@ struct FigurePainter {
         target=std::move(next);view=std::move(nextView);capacity=size;
         return true;
     }
-    bool paint(ID3D11DeviceContext* context,const ShapeData& data){
-        return paint(context,data,[]()->ID3D11Texture2D*{return nullptr;});
-    }
     template<class Allocate>
-    bool paint(ID3D11DeviceContext* context,const ShapeData& data,Allocate allocate,const Crop* crop=nullptr){
+    bool paint(ID3D11DeviceContext* context,const ShapeData& data,Allocate allocate){
         if(!data.width || !data.height || data.width>side || data.height>side || data.count<2 || data.count>256)return false;
-        if(crop && (crop->left>=crop->right || crop->top>=crop->bottom ||
-                    crop->right>data.width || crop->bottom>data.height))return false;
-        const UINT width=crop?crop->right-crop->left:data.width;
-        const UINT height=crop?crop->bottom-crop->top:data.height;
         const bool useBands=data.count>24;
         const UINT shift=data.height<=256?1:data.height<=512?2:3;
         const UINT bands=useBands?((data.height-1)>>shift)+1:0;
@@ -255,27 +244,21 @@ struct FigurePainter {
             }
         }
         const UINT entries=tiles?2*bands:bands;
-        const UINT clipAt=(bytes+entries*4+15)&~15u;
-        const UINT aligned=(clipAt+(crop?UINT(sizeof(Crop)):0)+255)&~255u;
+        const UINT aligned=(bytes+entries*4+255)&~255u;
         const UINT offset=streaming && nextOffset+aligned<=streamBytes ? nextOffset : 0;
         D3D11_MAPPED_SUBRESOURCE m{};
         if(FAILED(context->Map(params.Get(),0,offset?D3D11_MAP_WRITE_NO_OVERWRITE:D3D11_MAP_WRITE_DISCARD,0,&m)))return false;
         auto dst=static_cast<BYTE*>(m.pData)+offset;
         memcpy(dst,&data,bytes);
-        const UINT limits=(tiles?bands:0)|(crop?((clipAt/16-2)<<16):0);
-        memcpy(dst+offsetof(ShapeData,pad),&limits,sizeof limits);
+        const UINT tileOffset=tiles?bands:0;
+        memcpy(dst+offsetof(ShapeData,pad),&tileOffset,sizeof tileOffset);
         if(useBands)memcpy(dst+bytes,masks,entries*sizeof(UINT));
-        if(crop)memcpy(dst+clipAt,crop,sizeof(*crop));
         context->Unmap(params.Get(),0);
         nextOffset=offset+aligned;
         ID3D11Texture2D* output=allocate();
         Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> outputView;
         if(output)views.get(output,outputView.GetAddressOf(),[&](auto out){owner->CreateUnorderedAccessView(output,nullptr,out);});
         ID3D11UnorderedAccessView* destination=outputView?outputView.Get():view.Get();
-        if(crop){
-            const float clear[4]{};
-            context->ClearUnorderedAccessViewFloat(destination,clear);
-        }
         Microsoft::WRL::ComPtr<ID3D11ComputeShader> oldShader;
         Microsoft::WRL::ComPtr<ID3D11Buffer> oldBuffer;
         Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> oldView;
@@ -284,15 +267,14 @@ struct FigurePainter {
         context->CSGetShader(&oldShader,classes,&n);
         immediate->CSGetConstantBuffers1(0,1,&oldBuffer,&first,&count);
         context->CSGetUnorderedAccessViews(0,1,&oldView);
-        auto program=crop?(useBands?clipBandShader.Get():clipShader.Get()):(useBands?bandShader.Get():shader.Get());
-        context->CSSetShader(program,nullptr,0);
+        context->CSSetShader(useBands?bandShader.Get():shader.Get(),nullptr,0);
         if(streaming){
             const UINT from=offset/16,length=aligned/16;
             immediate->CSSetConstantBuffers1(0,1,params.GetAddressOf(),&from,&length);
         }else context->CSSetConstantBuffers(0,1,params.GetAddressOf());
         context->CSSetUnorderedAccessViews(0,1,&destination,nullptr);
-        if(useBands)context->Dispatch((width+31)/32,(height+1)/2,1);
-        else context->Dispatch((width+7)/8,(height+7)/8,1);
+        if(useBands)context->Dispatch((data.width+31)/32,(data.height+1)/2,1);
+        else context->Dispatch((data.width+7)/8,(data.height+7)/8,1);
         context->CSSetUnorderedAccessViews(0,1,oldView.GetAddressOf(),nullptr);
         if(oldBuffer)immediate->CSSetConstantBuffers1(0,1,oldBuffer.GetAddressOf(),&first,&count);
         else context->CSSetConstantBuffers(0,1,oldBuffer.GetAddressOf());

@@ -3,11 +3,14 @@
 #include <dxgi.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <cstring>
 #include <cwchar>
 #include <filesystem>
 #include <string_view>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
 #include "log.h"
 
@@ -17,6 +20,8 @@ extern "C" IMAGE_DOS_HEADER __ImageBase;
 namespace nsb {
 
 std::atomic<uint64_t> gpuImages, budgetFallbacks, createFallbacks;
+
+namespace {
 
 const wchar_t* cacheIniPath() {
     static const auto ini = [] {
@@ -30,14 +35,11 @@ const wchar_t* cacheIniPath() {
     return ini.empty() ? nullptr : ini.c_str();
 }
 
-std::optional<uint64_t> cacheLimitBytes(const wchar_t* iniPath, bool useEnvironment) {
+std::optional<uint64_t> cacheLimitBytes(const wchar_t* iniPath) {
     wchar_t value[64]{};
     constexpr DWORD capacity = _countof(value);
-    DWORD length = useEnvironment ? GetEnvironmentVariableW(L"NSB_VRAM_LIMIT_MB", value, capacity) : 0;
-    if (!length) {
-        if (!iniPath) return std::nullopt;
-        length = GetPrivateProfileStringW(L"Cache", L"LimitMB", L"auto", value, capacity, iniPath);
-    }
+    if (!iniPath) return std::nullopt;
+    const DWORD length = GetPrivateProfileStringW(L"Cache", L"LimitMB", L"auto", value, capacity, iniPath);
     if (length && length < capacity - 1) {
         if (_wcsicmp(value, L"auto") == 0) return std::nullopt;
         std::wstring_view text(value, length);
@@ -49,8 +51,6 @@ std::optional<uint64_t> cacheLimitBytes(const wchar_t* iniPath, bool useEnvironm
     log(L"NestedSceneBoost: GPU画像の上限指定が無効なため自動設定を使用します");
     return std::nullopt;
 }
-
-namespace {
 
 std::mutex& issuedMutex() {
     static auto* m = new std::mutex;
@@ -66,23 +66,39 @@ std::mutex settingsMutex;
 uint64_t automaticLimit = 0;
 Budget* activeBudget = nullptr;
 
+std::optional<uint64_t>& chosenLimit() {
+    static auto limit = cacheLimitBytes(cacheIniPath());
+    return limit;
+}
+
+// Render targets that scenes have given up, for the next scene of that size. One of each kind, the oldest first.
 struct Spare {
     ComPtr<ID3D11Texture2D> texture;
-    uint64_t bytes = 0;
+    D3D11_TEXTURE2D_DESC desc;
+    uint64_t bytes;
 };
+constexpr size_t mostSpares = 4;
 
-Spare& spare() {
-    static auto* slot = new Spare;
-    return *slot;
+std::vector<Spare>& spares() {
+    static auto* all = new std::vector<Spare>;
+    return *all;
+}
+
+std::vector<Spare>::iterator spareLike(const D3D11_TEXTURE2D_DESC& desc) {
+    return std::find_if(spares().begin(), spares().end(), [&](const Spare& s) { return !memcmp(&s.desc, &desc, sizeof desc); });
+}
+
+// Returns its texture.
+ComPtr<ID3D11Texture2D> takeSpare(std::vector<Spare>::iterator at) {
+    activeBudget->give(at->bytes);
+    auto texture = std::move(at->texture);
+    spares().erase(at);
+    return texture;
 }
 
 void applyLimit() {
-    auto limit = cacheLimitBytes(cacheIniPath()).value_or(automaticLimit);
-    auto& s = spare();
-    if (s.texture) {
-        activeBudget->give(s.bytes);
-        s.texture.Reset();
-    }
+    auto limit = chosenLimit().value_or(automaticLimit);
+    while (!spares().empty()) takeSpare(spares().begin());
     activeBudget->setLimit(limit);
     log(L"NestedSceneBoost: GPU 画像の上限 %llu MiB", (unsigned long long)(limit >> 20));
 }
@@ -124,16 +140,22 @@ void put(GpuImage* g, int32_t offset, T v) {
 
 }
 
+std::optional<uint64_t> cacheLimit() {
+    std::lock_guard lock(settingsMutex);
+    return chosenLimit();
+}
+
 bool saveCacheLimit(std::optional<unsigned> mib) {
     auto value = mib ? std::to_wstring(*mib) : L"auto";
     std::lock_guard lock(settingsMutex);
-    auto path = cacheIniPath();
-    if (!path || !WritePrivateProfileStringW(L"Cache", L"LimitMB", value.c_str(), path)) return false;
+    chosenLimit() = mib ? std::optional(uint64_t(*mib) << 20) : std::nullopt;
     if (activeBudget) applyLimit();
-    return true;
+    auto path = cacheIniPath();
+    return path && WritePrivateProfileStringW(L"Cache", L"LimitMB", value.c_str(), path);
 }
 
 std::atomic<uint64_t> transferred, returned;
+Sharing sharing;
 
 std::shared_ptr<void> makeGpuImage(ID3D11Texture2D* source, const Found& f, ID3D11Texture2D** finished) {
     D3D11_TEXTURE2D_DESC d;
@@ -149,19 +171,17 @@ std::shared_ptr<void> makeGpuImage(ID3D11Texture2D* source, const Found& f, ID3D
     ComPtr<ID3D11Texture2D> previous;
     {
         std::lock_guard lock(settingsMutex);
-        auto& s = spare();
-        if (s.texture) {
-            previous = std::move(s.texture);
-            budget.give(s.bytes);
+        if (take)
+            if (const auto same = spareLike(d); same != spares().end()) previous = takeSpare(same);
+        while (!budget.take(bytes)) {
+            if (spares().empty()) return fallback(budgetFallbacks, L"GPU 画像の合計が上限に達しました");
+            takeSpare(spares().begin());
         }
-        if (!budget.take(bytes)) return fallback(budgetFallbacks, L"GPU 画像の合計が上限に達しました");
     }
-    if (take && previous) {
-        D3D11_TEXTURE2D_DESC previousDesc;
-        previous->GetDesc(&previousDesc);
+    if (previous) {
         ComPtr<ID3D11Device> previousDevice;
         previous->GetDevice(&previousDevice);
-        if (previousDevice.Get() != dev.Get() || memcmp(&previousDesc, &d, sizeof d)) previous.Reset();
+        if (previousDevice.Get() != dev.Get()) previous.Reset();
     }
     ComPtr<ID3D11Texture2D> tex;
     if (!take) {
@@ -200,11 +220,15 @@ std::shared_ptr<void> makeGpuImage(ID3D11Texture2D* source, const Found& f, ID3D
         {
             std::lock_guard lock(settingsMutex);
             b->give(g->bytes);
-            auto& s = spare();
-            if (take && g->texture && !s.texture && b->take(g->bytes)) {
-                s.texture.Attach(g->texture);
-                s.bytes = g->bytes;
-                g->texture = nullptr;
+            // An object may still show it. Then the last one of them hands it back to the host.
+            const bool shared = g->texture && sharing.leave && sharing.leave(g->texture);
+            D3D11_TEXTURE2D_DESC desc;
+            if (take && g->texture && !shared && (g->texture->GetDesc(&desc), spareLike(desc) == spares().end())) {
+                if (spares().size() == mostSpares) takeSpare(spares().begin());
+                if (b->take(g->bytes)) {
+                    spares().push_back({{}, desc, g->bytes});
+                    spares().back().texture.Attach(std::exchange(g->texture, nullptr));
+                }
             }
         }
         if (g->texture) g->texture->Release();

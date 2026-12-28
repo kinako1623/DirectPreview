@@ -21,7 +21,7 @@
 #include <unordered_map>
 #include <unordered_set>
 namespace {
-#define PREVIEW_VERSION L"0.17.2"
+#define PREVIEW_VERSION L"0.17.3"
 // What the hooks share: the state of a playback, its options and counts, and the structures of the host.
 namespace fs=std::filesystem;
 using host::See;
@@ -97,19 +97,22 @@ Layout layout(void* target) {
     return v;
 }
 void* panel{};
+std::atomic<int> playerKind{0}; // the host plays the project and a scene in panels of their own
+int panelKind=0;
 // Until a playback's first display, reuse the last valid panel so prebuffered frames start small.
-// The zoom may have changed while stopped, and a fixed zoom can't show small frames, so read it again.
+// Its size and zoom may have changed while stopped, and a fixed zoom can't show small frames, so read them again.
 bool fitted(){
     if(ready)return true;
-    if(!bench.seed || layoutKnown || !remembered || !panel || !IsWindow(last.window))return false;
+    if(!bench.seed || layoutKnown || !remembered || playerKind!=panelKind || !panel || !IsWindow(last.window))return false;
     const auto now=layout(panel);
-    return now.window==last.window && now.zoom==0;
+    if(now.window!=last.window || now.zoom!=0)return false;
+    last.box=now.box;
+    return true;
 }
 struct Counts {
     uint64_t requests=0,scaled=0,displayed=0,bytes=0;
     UINT storedW=0,storedH=0,resizes=0,centered=0;
-    UINT draws=0,shaderDraws=0,culled=0,clipped=0,cameraCulled=0,cameraClipped=0;
-    uint64_t skippedPixels=0;
+    UINT draws=0,shaderDraws=0;
     UINT texts=0,mixedTexts=0;
     // Benchmark only: how unevenly the pictures were shown.
     double drift=0,longest=0;
@@ -176,6 +179,6 @@ FigureBuffer* newBuffer(UINT w,UINT h,UINT format){
 }
 using Service=host::Layout<See<0x1f2b30,0x110>,See<0x1ebc40,0x120>,See<0x1f2b30,0x138>>;
 ID3D11DeviceContext* hostContext(){return *reinterpret_cast<ID3D11DeviceContext**>(*reinterpret_cast<BYTE* const*>(host::at<0x5c2918>())+Service::at<0x110>());}
-using Context=host::Layout<See<0x12c6e0,0xc>,See<0x12c6e0,0x10,3>,See<0x1c1690,0x10>,See<0x12c6e0,0x40,2>,See<0x1c1690,0x40>,See<0x12c6e0,0x50>,
-    See<0x136ca0,0x118>,See<0x139d90,0x118>,See<0x294300,0x118>>; // what a filter draws with
+using Context=host::Layout<See<0x12c6e0,0xc>,See<0x12c6e0,0x10,3>,See<0x12c6e0,0x40,2>,See<0x12c6e0,0x50>,
+    See<0x136ca0,0x118,1>,See<0x294300,0x118>>; // what a filter draws with
 }

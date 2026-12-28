@@ -2,6 +2,7 @@
 #include "play_state.h"
 #include "log.h"
 namespace {
+void markGuesses(bool running);
 // Tells what an update of AviUtl2 has changed, for a report from somebody whose version we have not seen.
 void logChanges(){
     const auto list=[](avihook::Match how){
@@ -24,13 +25,13 @@ bool install() try {
     if(!disk)return false;
     host::Build::find(*disk,noGuesses);
     logChanges();
+    markGuesses(true);
     rdata=nsb::Image::fromModule(GetModuleHandleW(nullptr))->section(".rdata");
     // Each part asks for every place it uses and for the structures it reads, and is left out if the host has changed
     // there or another plugin has patched it. The others go on without it.
     const auto same=[&](std::initializer_list<uint32_t> names){return host::Build::ready(*disk,names);};
-    // For what depends on more than the calls and members that See names: no guesses.
+    // For what depends on more than the calls and members that See names, or has a double in the host: no guesses.
     const auto sure=[&](std::initializer_list<uint32_t> names){return host::Build::ready(*disk,names,avihook::Match::loose);};
-    const auto exact=[&](std::initializer_list<uint32_t> names){return host::Build::ready(*disk,names,avihook::Match::exact);};
     auto folder=fs::path(file).parent_path();
     if(fs::is_regular_file(folder/L"PreviewBench.flag")){
         csv=folder/L"bench.csv";
@@ -47,21 +48,19 @@ bool install() try {
     bool any=false;
     const auto hook=[&](uint32_t name,auto replacement,auto& original){any=true;g->add(host::Build::rva(name),replacement,original);};
     const bool gpu=same({0x5c2918,0x12c6e0,0x2eb4c4,0x1f4850,0x1f2b30}) && Service::sound() && Context::sound() && FigureBuffer::Members::sound();
-    if(gpu && same({0x28ba30,0x28ba35,0x1f0c40,0x830e0,0x1f21f0,0x89d7b,0x89d80,0x8fd3c,0x8fd41,0x1f0da0,0x1f2a70,0x1f2880,0x1e6320}) &&
-       Panel::sound() && Target::Members::sound() && Picture::Members::sound() && Shader::sound() && Shown::sound()){
+    if(gpu && same({0x28b870,0x28ba30,0x28ba35,0x1f0c40,0x830e0,0x1f21f0,0x89d7b,0x89d80,0x8fd3c,0x8fd41,0x1f0da0,0x1f2a70,0x1f2880,0x1e6320,0x28ba70}) &&
+       Playback::sound() && Panel::sound() && Target::Members::sound() && Picture::Members::sound() && Shader::sound() && Shown::sound()){
         hook(0x1f0c40,readFrame,readOriginal);
         hook(0x830e0,displayFrame,displayOriginal);
+        hook(0x28b870,queuePicture,queueOriginal);
     }
     if(!csv.empty() && sure({0x29a590,0x4be298,0x4beb10}) && Worker::sound())
         hook(0x29a590,renderTask,renderOriginal);
-    if(gpu && same({0x29ce30,0x29b930,0x29b9cf,0x29bad0}) && Figure::Members::sound() && Path::sound()){
+    if(gpu && same({0x29ce30,0x29bad0}) && sure({0x29b930,0x29b9cf}) && Figure::Members::sound() && Path::sound()){
         hook(0x29bad0,drawFigure,drawOriginal);
-        if(exact({0x1b7630,0x294b55,0x294b6e,0x139ea0,0x2923a0,0x292560,0x12d920,0x1c1690,0x139d90,0x136ca0,0x12f8e0,0x237580,
-                  0x4a3a00,0x4a3a70,0x4a45d8,0x4a46b8,0x4a5e08,0x4a6390,0x4a8278,0x4a9f68}))
-            hook(0x1b7630,loadFigure,loadOriginal);
     }
-    const bool sameText=gpu && same({0x1f7fd0,0x1f8100,0x1ebc40,0x1feee0,0x1f8cd0,0x1f8da6,0x1ebe20,0x1f9bf0,0x1f9600,0x1f7d80,
-        0x1bbb07,0x1bca06,0x27a359,0x5c2808,0x29bad0}) && Text::sound() && Drawing::sound();
+    const bool sameText=gpu && same({0x1f7fd0,0x1f8100,0x1ebc40,0x1feee0,0x1f8cd0,0x1f8da6,0x1ebe20,0x1f9bf0,0x1f9600,
+        0x1bbb07,0x1bca06,0x27a359,0x5c2808,0x29bad0}) && sure({0x1f7d80}) && Text::sound() && Drawing::sound();
     if(sameText){
         hook(0x1f7fd0,renderText,textOriginal);
         hook(0x1ebe20,drawOutline,outlineOriginal);
@@ -69,12 +68,11 @@ bool install() try {
         hook(0x1f9600,textImage,imageOriginal);
         hook(0x1f7d80,strikeLine,strikeOriginal);
     }
-    knownOutlineCall=sameText;
     if(same({0x13570,0x134f0}))
         hook(0x13570,buildRegex,regexOriginal);
-    if(same({0xbb670}))
+    if(same({0xbb670,0x2eb4c4}))
         hook(0xbb670,searchTag,searchOriginal);
-    if(same({0x12c6e0,0x1b9570,0x1b9930,0x2913b0,0x22ad0}) && Movie::sound() && Pictures::sound() && Context::sound() && MovieObject::sound())
+    if(same({0x12c6e0,0x1b9570,0x1b9930,0x2913b0,0x22ad0,0x1c1690}) && Movie::sound() && Pictures::sound() && Context::sound() && MovieObject::sound())
         hook(0x1b9570,preloadMovie,preloadOriginal);
     if(same({0x24b5b0,0x24b74c,0x2b300,0x1e6320,0x22330}) && Picture::Members::sound() && Memory::Members::sound() && Reading::sound())
         hook(0x1e6320,convertPicture,convertOriginal);
@@ -108,7 +106,7 @@ bool install() try {
     lendCopies=false;
     if(sameBuffers){
         hook(0x1f50a0,cloneBuffer,cloneOriginal);
-        lendCopies=sameDraw && same({0x1b11b0,0x1b1b93,0x1f4780});
+        lendCopies=sameDraw && sure({0x1b11b0,0x1b1b93,0x1f4780,0x137490,0x137665});
         if(lendCopies){
             hook(0x1f4780,makeBuffer,makeOriginal);
             hook(0x137490,drawInto,intoOriginal);
@@ -130,15 +128,20 @@ bool install() try {
         hook(0x23ca10,sourcePicture,sourceOriginal);
         hook(0x23d680,resultPicture,resultOriginal);
     }
-    if(gpu && same({0x206920,0x139c70}) && Vertices::Members::sound()){
+    if(gpu && sure({0x206920,0x139c70}) && Vertices::Members::sound()){
         hook(0x206920,sendPositions,positionsOriginal);
         hook(0x139c70,sendNormals,normalsOriginal);
     }
-    waitTimer=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);
-    if(same({0x28ba70,0x2df918,0x2df920,0x4c6f98}) && Player::sound() && Scene::sound() && waitTimer)
+    if(same({0x28ba70,0x28b6f0,0x2df918,0x2df920,0x4c6f98,0x7f370,0x28afa7,0x28afac,0x28bec0,0x2077e0,0x2b300,0x2eb4c4,0x2eb490,0x2f98b0}) &&
+       sure({0x28c170,0x2078d0}) && Player::sound() && Scene::sound() && Memory::Members::sound() && Voice::sound() && (lookTimer=fineTimer())){
         hook(0x28ba70,updateVideo,updateOriginal);
+        hook(0x7f370,setTimer,timerOriginal);
+        hook(0x28c170,updateSound,soundOriginal);
+        hook(0x2078d0,queueSound,queueSoundOriginal);
+    }
     if(any)g->enable();
     hooks=g.release();
+    if(sameSize)nsb::sharing={shareScene,[](ID3D11Texture2D* t){return shares.leave(t);}};
     // The host loads these later from the same place.
     scriptsReady=scriptsJit::install(LoadLibraryW((folder/L"luaJIT.dll").c_str()));
     scriptsReady|=scriptsLua::install(LoadLibraryW((folder/L"lua.dll").c_str()));

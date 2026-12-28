@@ -13,8 +13,6 @@ fxc /nologo /T vs_5_0 /E quad /O3 /Fh quad.h /Vn quadCode ..\src\shaders\present
 fxc /nologo /T ps_5_0 /E pixel /O3 /Fh pixel.h /Vn pixelCode ..\src\shaders\present.hlsl || exit /b 1
 fxc /nologo /T cs_5_0 /E paint /O3 /Fh paint.h /Vn paintCode ..\src\shaders\figures.hlsl || exit /b 1
 fxc /nologo /T cs_5_0 /E paintBands /O3 /Fh paintBands.h /Vn bandCode ..\src\shaders\figures.hlsl || exit /b 1
-fxc /nologo /T cs_5_0 /E paintClip /O3 /Fh paintClip.h /Vn clipCode ..\src\shaders\figures.hlsl || exit /b 1
-fxc /nologo /T cs_5_0 /E paintBandsClip /O3 /Fh paintBandsClip.h /Vn clipBandCode ..\src\shaders\figures.hlsl || exit /b 1
 for %%s in (fillEdge strokeEdge glyph) do fxc /nologo /T vs_5_0 /E %%s /O3 /Fh %%s.h /Vn %%sCode ..\src\shaders\text.hlsl || exit /b 1
 for %%s in (fillArea strokeArea glyphColor) do fxc /nologo /T ps_5_0 /E %%s /O3 /Fh %%s.h /Vn %%sCode ..\src\shaders\text.hlsl || exit /b 1
 set "CL=/nologo /std:c++20 /MT /O2 /utf-8 /EHsc /W4 /wd4828 %same% /DNOMINMAX /DUNICODE /D_UNICODE /I. /I..\src /I..\src\avihook /I..\src\avihook\image /I..\src\scene /I..\third_party\aviutl2_sdk /I..\third_party\minhook\include"

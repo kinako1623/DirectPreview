@@ -30,8 +30,8 @@ int scriptShader(void* lua){ // obj.pixelshader(name,target,resources,constants,
     struct Restore { ScriptDraw prev; ~Restore(){scriptDraw=prev;} } restore{scriptDraw};
     const auto api=*reinterpret_cast<BYTE* const*>(host::at<0x5c2f50>());
     const int count=field<int(*)(void*)>(api,Api::at<0x90>())(lua);
-    const bool copies=count<5 || !strcmp(field<const char*(*)(void*,int,size_t*)>(api,Api::at<0x10>())(lua,5,nullptr),"copy");
-    scriptDraw={copies};
+    const auto blend=count<5?"copy":field<const char*(*)(void*,int,size_t*)>(api,Api::at<0x10>())(lua,5,nullptr);
+    scriptDraw={blend && !strcmp(blend,"copy")};
     return scriptShaderOriginal(lua);
 }
 using SourceView=ID3D11ShaderResourceView*(*)(ShaderBuffer*,void*,void*,double);

@@ -343,13 +343,6 @@ std::optional<Found> findScene(const Image& img, std::vector<Step>& steps) {
     f.resourceFormat = o("rbFormat");
     f.resourceTexture = o("rbTexture");
     f.resourceSize = o("rbLast") + 8;
-    auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(img.at(0));
-    auto nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(img.at(dos->e_lfanew));
-    const auto timestamp = nt->FileHeader.TimeDateStamp;
-    const wchar_t* version = L"未確認のビルド。フック対象と関連構造の検査に合格";
-    if (img.size() == 0x5fc000 && timestamp == 0x6aee6718) version = L"AviUtl2 2.1.17";
-    if (img.size() == 0x62e000 && timestamp == 0x6b1c9af1) version = L"AviUtl2 2.1.22";
-    steps.push_back({L"host_build", true, version});
     return f;
 }
 

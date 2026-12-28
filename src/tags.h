@@ -64,8 +64,8 @@ private:
             }
             else if(*p==L'$'){item.end=true;p++;}
             else{
-                if(*p==L'\\' && !wcschr(L"$/\\",*++p))return false;
-                else if(p[-1]!=L'\\' && wcschr(L".*+?{}]^",*p))return false;
+                const bool escaped=*p==L'\\';
+                if(escaped?!wcschr(L"$/\\",*++p):wcschr(L".*+?{}]^",*p)!=nullptr)return false;
                 if(!*p)return false;
                 item.set={*p,*p};
                 p++;

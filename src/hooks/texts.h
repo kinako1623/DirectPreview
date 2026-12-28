@@ -1,7 +1,7 @@
 #pragma once
 #include "state.h"
 namespace {
-using Text=host::Layout<See<0x1f7fd0,0x1bc>,See<0x1f8cd0,0x118>,See<0x1f9600,0x3a0>,See<0x1f7d80,0x410>>;
+using Text=host::Layout<See<0x1f7fd0,0x1bc>,See<0x1f8cd0,0x118>,See<0x1f9600,0x3a0,1>,See<0x1f9bf0,0x58>,See<0x1f7d80,0x410>>;
 using Drawing=host::Layout<See<0x29bad0,0x158>,See<0x29ce30,0x158>>; // has the Direct2D factory
 // The host widens every glyph outline with Direct2D on the CPU and opens and flushes a target per text
 // object. While a text is laid out here its outlines go to TextPainter instead. Direct2D opens on the same
@@ -71,7 +71,6 @@ D2D1_COLOR_F brushColor(ID2D1Brush* brush){
 // Hand it ours at that one call instead.
 preview::GlyphOutline glyphOutline; // under figureGate, like the painter
 std::atomic<bool> directOutlines{true};
-bool knownOutlineCall=false;
 using CreatePath=HRESULT(STDMETHODCALLTYPE*)(ID2D1Factory*,ID2D1PathGeometry**);
 CreatePath createPathOriginal{};
 HRESULT STDMETHODCALLTYPE createPath(ID2D1Factory* factory,ID2D1PathGeometry** out){
@@ -80,7 +79,7 @@ HRESULT STDMETHODCALLTYPE createPath(ID2D1Factory* factory,ID2D1PathGeometry** o
     return S_OK;
 }
 void watchOutlines(ID2D1Factory* factory){
-    if(createPathOriginal || !knownOutlineCall)return;
+    if(createPathOriginal)return;
     auto slot=*reinterpret_cast<CreatePath**>(factory)+10; // ID2D1Factory::CreatePathGeometry
     DWORD old{};
     if(!VirtualProtect(slot,sizeof *slot,PAGE_READWRITE,&old))return;
@@ -116,7 +115,7 @@ using ColorGlyph=bool(*)(BYTE*,float,float);
 ColorGlyph colorOriginal{};
 bool colorGlyph(BYTE* text,float x,float y){
     if(textPass && !textPass->native){
-        auto font=reinterpret_cast<IUnknown*(*)(BYTE*)>(host::at<0x1feee0>())(text+(field<void*>(text,Text::at<0x118>())?Text::at<0x118>():0x58));
+        auto font=reinterpret_cast<IUnknown*(*)(BYTE*)>(host::at<0x1feee0>())(text+(field<void*>(text,Text::at<0x118>())?Text::at<0x118>():Text::at<0x58>()));
         preview::ComPtr<IDWriteFontFace2> face;
         if(SUCCEEDED(font->QueryInterface(IID_PPV_ARGS(&face))) && !face->IsColorFont())return false;
         textPass->open();

@@ -1,20 +1,11 @@
 cbuffer Shape : register(b0) {
     float4 color;
-    uint width, height, count, offsets;
-    // Band masks follow the active edges, packed four per constant.
-    float4 edges[256+64+5];
+    uint width, height, count, tileOffset;
+    // Band masks follow the active edges, packed four per constant. FigurePainter takes nothing wider or higher than
+    // 1024, so there are 128 bands at most, and 8 bits hold the number of a tile.
+    float4 edges[256+64];
 };
 RWTexture2D<float4> target : register(u0);
-
-bool visible(inout uint2 id) {
-    uint clipAt=offsets>>16;
-    uint4 rect=asuint(edges[clipAt]);
-    id+=rect.xy;
-    float3 center=float3(float2(id)+.5,1);
-    float4 dist=float4(dot(center,edges[clipAt+1].xyz),dot(center,edges[clipAt+2].xyz),
-                       dot(center,edges[clipAt+3].xyz),dot(center,edges[clipAt+4].xyz));
-    return all(id<rect.zw) && all(dist>=0);
-}
 
 // Integrate the area to the right of each directed edge inside the pixel.
 float integrate(uint2 id, uint start, uint end, float area) {
@@ -25,9 +16,9 @@ float integrate(uint2 id, uint start, uint end, float area) {
         if (y0 >= y1) continue;
         float2 x = edge.x + (float2(y0,y1) - edge.y) * edge.w - float(id.x);
         float left = min(x.x,x.y), right = max(x.x,x.y);
-        float span = max(right-left, 1e-6);
         float a = saturate(left), b = saturate(right);
-        float coverage = (a==b) ? 1-a : (max(-left,0.0) + (b-a)*(1-0.5*(a+b))) / span;
+        // The area beside a steep edge needs no division by its width, which has hardly any digits left.
+        float coverage = (right-left<1e-4) ? 1-0.5*(a+b) : (a==b) ? 1-a : (max(-left,0.0) + (b-a)*(1-0.5*(a+b))) / (right-left);
         area += coverage * (y1-y0) * (edge.z>edge.y ? 1.0 : -1.0);
     }
     return area;
@@ -40,7 +31,6 @@ void fillPixel(uint2 id) {
 }
 
 void fillBandPixel(uint2 id) {
-    uint tileOffset=offsets&65535;
     uint band = id.y >> (height<=256 ? 1 : height<=512 ? 2 : 3);
     [branch] if(tileOffset){
         uint k=band+tileOffset;
@@ -71,7 +61,6 @@ void fillBandPixel(uint2 id) {
     target[id.xy] = float4(color.rgb * alpha, alpha);
 }
 
-// Keep the full-image kernels free of clip-buffer reads and plane tests.
 [numthreads(8,8,1)]
 void paint(uint3 id : SV_DispatchThreadID) {
     if(id.x<width && id.y<height)fillPixel(id.xy);
@@ -80,16 +69,3 @@ void paint(uint3 id : SV_DispatchThreadID) {
 void paintBands(uint3 id : SV_DispatchThreadID) {
     if(id.x<width && id.y<height)fillBandPixel(id.xy);
 }
-[numthreads(8,8,1)]
-void paintClip(uint3 id : SV_DispatchThreadID) {
-    if(visible(id.xy))fillPixel(id.xy);
-}
-[numthreads(32,2,1)]
-void paintBandsClip(uint3 id : SV_DispatchThreadID) {
-    if(visible(id.xy))fillBandPixel(id.xy);
-}
-
-
-
-
-

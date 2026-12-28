@@ -63,6 +63,7 @@ struct LastRead {
     static std::array<size_t,3> places(size_t bytes){return {0,bytes/2&~size_t(15),bytes-sizeof mark};}
     static void set(void* data,size_t bytes){for(auto at:places(bytes))memcpy(static_cast<BYTE*>(data)+at,mark,sizeof mark);}
     static bool untouched(const void* data,size_t bytes){
+        if(bytes<sizeof mark)return false;
         const auto all=places(bytes);
         return std::all_of(all.begin(),all.end(),[&](size_t at){return !memcmp(static_cast<const BYTE*>(data)+at,mark,sizeof mark);});
     }
@@ -83,10 +84,10 @@ void convertPicture(Picture* picture,BITMAPINFOHEADER* header,void* data){
         const auto& before=*reinterpret_cast<const Memory*>(&static_cast<Picture*>(lastRead.picture.get())->data());
         memcpy(data,before.data(),std::min(before.used(),read.used()));
     }
-    if(!row || row!=stride || data!=read.data() || !own.data() || bytes<64 || bytes>std::min(read.capacity(),own.capacity()))
+    // A small picture must not end up with the memory of a big one: the host counts only what it uses.
+    if(!row || row!=stride || data!=read.data() || !own.data() || bytes<64 || bytes>own.capacity() || read.capacity()!=own.capacity())
         return convertOriginal(picture,header,data);
     std::swap(read.data(),own.data());
-    std::swap(read.capacity(),own.capacity());
     LastRead::set(read.data(),read.used());
     // The host made the picture with make_shared, so its counts are just before it.
     struct { void* picture; void* counts; } shared{picture,reinterpret_cast<BYTE*>(picture)-0x10};

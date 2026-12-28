@@ -409,6 +409,8 @@ def main():
         if places[name][2] or len(at) < max(which, 1):
             sys.exit(f"{name:#x} does not use a member at {offset:#x}" + f" {which} times" * bool(which))
         at = at[which - 1:which] if which else at
+        if len({bool(a[0]) for a in at}) > 1:
+            sys.exit(f"{name:#x} uses {offset:#x} as a member and in calls through a table: name one with See<function,offset,which>")
         members.append((name, offset, which, index[f], len(witnesses), len(at)))
         witnesses += at
 

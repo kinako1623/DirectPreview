@@ -5,6 +5,7 @@ struct Edge { float4 seg : EDGE; float2 ext : EXTENT; uint id : SV_VertexID; };
 struct Line { float4 pos : SV_Position; nointerpolation float4 seg : EDGE; nointerpolation float radius : RADIUS; };
 float4 place(float2 p,float2 size) { return float4(p.x/size.x*2-1,1-p.y/size.y*2,0,1); }
 
+// ext.x is the right end of the glyph, always a whole pixel.
 Line fillEdge(Edge i) {
     Line o;
     o.seg=i.seg;o.radius=0;
@@ -19,7 +20,7 @@ float4 fillArea(Line v) : SV_Target {
     if(y0>=y1)return 0;
     float2 x=v.seg.x+(float2(y0,y1)-a0)*((v.seg.z-v.seg.x)/(a1-a0))-id.x;
     float l=min(x.x,x.y),h=max(x.x,x.y),a=saturate(l),b=saturate(h);
-    float c=(a==b)?1-a:(max(-l,0)+(b-a)*(1-.5*(a+b)))/max(h-l,1e-6);
+    float c=(h-l<1e-4)?1-.5*(a+b):(a==b)?1-a:(max(-l,0)+(b-a)*(1-.5*(a+b)))/(h-l);
     return float4(c*(y1-y0)*(a1>a0?1:-1),0,0,0);
 }
 
@@ -49,7 +50,7 @@ Cell glyph(Glyph i) {
     o.move=i.move.xy;o.fill=i.fill;o.stroke=i.stroke;
     return o;
 }
-// The outline goes under the fill. Colors are premultiplied like the host's.
+// The outline goes under the fill. The colors come as they are and leave multiplied by their alpha, like the host's.
 float4 glyphColor(Cell v) : SV_Target {
     float2 m=mask.Load(int3(v.pos.xy+v.move,0));
     float4 f=float4(v.fill.rgb,1)*(v.fill.a*saturate(abs(m.x))), s=float4(v.stroke.rgb,1)*(v.stroke.a*m.y);

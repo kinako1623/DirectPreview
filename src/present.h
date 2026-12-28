@@ -33,19 +33,41 @@ inline Rect viewport(Rect box,UINT sourceW,UINT sourceH,UINT frameW,UINT frameH)
     }
     return {0,0,box.w,box.h};
 }
+// Seconds until the UI thread looks at the pictures again, once it has shown what was due. left: until the next picture
+// is due, below zero if it is late. period: how often the host would look by itself.
+inline double nextLook(std::optional<double> left,double period){
+    constexpr double early=0.0005; // also leaves the messages of the window their turn
+    return left?std::clamp(*left-early,early,period):0.002;
+}
+// The host sets its clock to the start of the playback when enough pictures are there. When the sound breaks off, it
+// takes the time at which the sound starts again for such a start, and the clock leaps ahead by up to a second.
+struct StartGate {
+    bool started=false;
+    double last=0;
+    bool hold(double clock,double start){
+        if(clock<last)started=false; // looped
+        last=clock;
+        if(clock>=start)started=true;
+        return started && clock<start;
+    }
+};
+// How many pictures' worth of sound go into one buffer, for the 64 that XAudio2 takes to last two seconds.
+inline size_t soundPieces(double fps,double speed){return size_t(std::clamp(std::ceil(fps*speed*2/64),1.,64.));}
 struct Blit {
     ComPtr<ID3D11VertexShader> vs;
     ComPtr<ID3D11PixelShader> ps;
     ComPtr<ID3D11SamplerState> sampler;
+    ComPtr<ID3D11Buffer> size; // of the output
     bool init(ID3D11Device* dev) {
         D3D11_SAMPLER_DESC s{};
         s.Filter=D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
         s.AddressU=s.AddressV=s.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;
         s.MaxLOD=D3D11_FLOAT32_MAX;
         s.ComparisonFunc=D3D11_COMPARISON_NEVER;
+        const D3D11_BUFFER_DESC b{16,D3D11_USAGE_DEFAULT,D3D11_BIND_CONSTANT_BUFFER};
         return SUCCEEDED(dev->CreateVertexShader(quadCode,sizeof quadCode,nullptr,&vs)) &&
             SUCCEEDED(dev->CreatePixelShader(pixelCode,sizeof pixelCode,nullptr,&ps)) &&
-            SUCCEEDED(dev->CreateSamplerState(&s,&sampler));
+            SUCCEEDED(dev->CreateSamplerState(&s,&sampler)) && SUCCEEDED(dev->CreateBuffer(&b,nullptr,&size));
     }
     void draw(ID3D11DeviceContext* dc,ID3D11RenderTargetView* target,ID3D11ShaderResourceView* view,Rect area) {
         D3D11_VIEWPORT vp{float(area.x),float(area.y),float(area.w),float(area.h),0,1};
@@ -55,6 +77,9 @@ struct Blit {
         dc->VSSetShader(vs.Get(),nullptr,0);
         dc->PSSetShader(ps.Get(),nullptr,0);
         dc->PSSetSamplers(0,1,sampler.GetAddressOf());
+        const float output[4]{vp.Width,vp.Height};
+        dc->UpdateSubresource(size.Get(),0,nullptr,output,0,0);
+        dc->PSSetConstantBuffers(0,1,size.GetAddressOf());
         dc->PSSetShaderResources(0,1,&view);
         dc->Draw(3,0);
         ID3D11ShaderResourceView* none{};
@@ -100,7 +125,7 @@ struct Mark {
 };
 struct Queue {
     static constexpr size_t budget=512ull*1024*1024;
-    std::array<Frame,64> slots{};
+    std::array<Frame,256> slots{}; // the host draws half a second ahead, or as long as the user sets
     UINT width{},height{},storedW{},storedH{};
     size_t peakBytes{};
     bool full{};
@@ -165,23 +190,23 @@ struct Queue {
         peakBytes=std::max(peakBytes,allocated);
         return empty;
     }
-    // Taking the keyed mutex flushes the context, so callers that time the GPU acquire first.
+    // Before push(). Taking the keyed mutex flushes the context, which is why it is a step of its own: the GPU is timed after it.
     bool acquire(Frame* f) {
         if(f && f->producer && f->producer->AcquireSync(0,5)==S_OK)return true;
         if(f)*f={};
         return false;
     }
-    bool push(Frame* f,void* key,ID3D11Texture2D* rgba,bool acquired=false) {
-        if(!f || !key || !rgba || f->w!=storedW || f->h!=storedH){if(acquired && f)*f={};return false;}
+    bool push(Frame* f,void* key,ID3D11Texture2D* rgba) {
+        if(!f)return false;
+        if(!key || !rgba || f->w!=storedW || f->h!=storedH){*f={};return false;}
         ComPtr<ID3D11CommandList> list;
         if(storedW!=width || storedH!=height){
             ComPtr<ID3D11ShaderResourceView> view;
             if((!f->output && FAILED(src->CreateRenderTargetView(f->write.Get(),nullptr,&f->output))) ||
-               FAILED(src->CreateShaderResourceView(rgba,nullptr,&view))){if(acquired)*f={};return false;}
+               FAILED(src->CreateShaderResourceView(rgba,nullptr,&view))){*f={};return false;}
             scale.draw(commands.Get(),f->output.Get(),view.Get(),{0,0,int(storedW),int(storedH)});
-            if(FAILED(commands->FinishCommandList(FALSE,&list))){if(acquired)*f={};return false;}
+            if(FAILED(commands->FinishCommandList(FALSE,&list))){*f={};return false;}
         }
-        if(!acquired && !acquire(f))return false;
         if(list)encoder->ExecuteCommandList(list.Get(),TRUE);
         else encoder->CopyResource(f->write.Get(),rgba);
         if(marker)marker->Signal(fence.Get(),++pushed); // ReleaseSync submits it with the frame
@@ -212,7 +237,7 @@ struct Screen {
     ComPtr<ID3D11RenderTargetView> target;
     Blit blit;
     void hide(){
-        if(child && IsWindow(child))ShowWindowAsync(child,SW_HIDE);
+        if(child && IsWindow(child))ShowWindow(child,SW_HIDE); // now, or it would hide the next frame
     }
     void close(){
         auto window=child;
@@ -235,7 +260,7 @@ struct Screen {
         if(!child)return false;
         DXGI_SWAP_CHAIN_DESC1 d{};
         d.Width=r.w;d.Height=r.h;d.Format=DXGI_FORMAT_R8G8B8A8_UNORM;d.SampleDesc.Count=1;
-        d.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;d.BufferCount=2;
+        d.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;d.BufferCount=3; // with two, Present waits for the monitor
         d.SwapEffect=DXGI_SWAP_EFFECT_FLIP_DISCARD;
         d.Scaling=DXGI_SCALING_STRETCH;
         if(FAILED(factory->CreateSwapChainForHwnd(dev,child,&d,nullptr,nullptr,&chain)))return false;

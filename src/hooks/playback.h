@@ -142,7 +142,7 @@ bool send(void* out,Target* src) {
     }
     auto shader=*static_cast<unsigned char**>(out)+Shader::at<0xb0>();
     reinterpret_cast<void(*)(void*,void*,ID3D11ShaderResourceView*,int)>(host::at<0x1f21f0>())(shader,color->memory,original.Get(),0);
-    const bool pushed=queue.push(frame,out,(*color)->texture(),true);
+    const bool pushed=queue.push(frame,out,(*color)->texture());
     if(gpuClock)gpuClock->end();
     if(!pushed)return false;
     if(fits){
@@ -157,6 +157,19 @@ bool send(void* out,Target* src) {
 // of a busy GPU. Presenting then waits for all of them, and by that time the host drops the queued frames as late.
 // Stay one frame ahead: waiting for every frame would keep the CPU and the GPU from working at the same time.
 std::atomic<bool> pace{true};
+// The host reads a picture under its playback lock, which the UI thread needs as well, so wait once it is released.
+using QueuePicture=void(*)(void*,int,Target*);
+QueuePicture queueOriginal{};
+preview::Mark earlier; // of the render thread
+using Playback=host::Layout<See<0x28ba70,0x370>,See<0x28ba70,0x3a9>>;
+bool shownAgain=false; // of the render thread: the host keeps these pictures for the next round, so it needs their pixels
+void queuePicture(void* self,int number,Target* src){
+    const auto player=*static_cast<BYTE**>(self);
+    playerKind=field<int>(player,Playback::at<0x370>());
+    shownAgain=field<BYTE>(player,Playback::at<0x3a9>());
+    queueOriginal(self,number,src);
+    std::exchange(earlier,{}).wait();
+}
 int frameNumber(const void* image){int n;memcpy(&n,static_cast<const BYTE*>(image)-8,sizeof n);return n;} // for the benchmark
 uintptr_t readFrame(void* out,Target* src) {
     if(_ReturnAddress()!=host::at<0x28ba35>() || !src)return readOriginal(out,src);
@@ -166,11 +179,10 @@ uintptr_t readFrame(void* out,Target* src) {
     preview::timeline.add("read_begin",number);
     preview::commands.frame();
     bool gpu=false;
-    preview::Mark earlier;
     {
         std::scoped_lock lock(gate,figureGate);
         queue.forget(out);
-        if(direct && !bench.verify && (fitted() || (!layoutKnown && preload)) && !failed){
+        if(direct && !shownAgain && !bench.verify && (fitted() || (!layoutKnown && preload)) && !failed){
             try{gpu=send(out,src);}catch(...){gpu=false;}
             if(gpu){
                 sendFailures=0;
@@ -181,16 +193,14 @@ uintptr_t readFrame(void* out,Target* src) {
             if(!gpu)preload=false;
         }
     }
-    earlier.wait(); // not under the locks, the UI thread shows pictures under them
     uintptr_t ret=gpu?0:readOriginal(out,src);
     preview::timeline.add("read_end",number,gpu);
 #ifdef PREVIEW_PIXEL_CHECK
     if(bench.verify && !gpu && matchesPicture(out,src->w(),src->h())){
-        int number{};
-        memcpy(&number,static_cast<BYTE*>(out)-8,sizeof number);
+        const int at=frameNumber(out);
         auto& p=shownPicture(out);
-        if(number>=0 && number<240 && number%20==0){
-            std::ofstream frame(csv.parent_path()/("check-"+std::to_string(int(gpuFigures.load()))+"-"+std::to_string(number)+".rgba"),std::ios::binary);
+        if(at>=0 && at<240 && at%20==0){
+            std::ofstream frame(csv.parent_path()/("check-"+std::to_string(int(gpuFigures.load()))+"-"+std::to_string(at)+".rgba"),std::ios::binary);
             for(UINT y=0;y<p.h();y++)frame.write(static_cast<char*>(p.data())+size_t(p.stride())*y,p.w()*4);
         }
     }
@@ -221,6 +231,7 @@ uintptr_t displayFrame(void* target,void* image) {
         auto next=layout(target);
         last=next;
         panel=target;
+        panelKind=playerKind;
         layoutKnown=true;
         ready=last.valid();
         remembered=ready;

@@ -3,6 +3,7 @@
 #include "text.h"
 #include "tags.h"
 #include "models.h"
+#include "visibility.h"
 #include "scripts.h"
 #include "shaders.h"
 #include <d3dcompiler.h>
@@ -17,6 +18,7 @@
 #include <cstdio>
 #include <vector>
 using namespace preview;
+bool sent(Queue& q,Frame* f,void* key,ID3D11Texture2D* picture){return q.acquire(f) && q.push(f,key,picture);}
 void testQueue(ID3D11Device* dev){
     auto r=fit({10,4,640,480},1920,1080);
     assert(r.x==10 && r.y==64 && r.w==640 && r.h==360);
@@ -36,7 +38,7 @@ void testQueue(ID3D11Device* dev){
         for(UINT j=0;j<input.size();j++)input[j]=0xff000000|(j+pass*100000);
         q.encoder->UpdateSubresource(src.Get(),0,nullptr,input.data(),320*4,0);
         q.forget(key);
-        assert(q.push(q.claim(),key,src.Get()));
+        assert(sent(q,q.claim(),key,src.Get()));
         if(pass==1)continue;
         auto f=q.find(key);
         assert(f && f->consumer->AcquireSync(1,500)==S_OK);
@@ -70,10 +72,10 @@ void testQueue(ID3D11Device* dev){
     D3D11_SUBRESOURCE_DATA data{input.data(),4*3840,0};
     assert(SUCCEEDED(dev->CreateTexture2D(&d,&data,&src)));
     auto early=large.claim();
-    assert(large.push(early,keys+1,src.Get()));
+    assert(sent(large,early,keys+1,src.Get()));
     assert(large.init(dev,3840,2160,{0,0,640,480}));
     assert(large.storedW==640 && large.storedH==360);
-    assert(large.push(large.claim(),keys,src.Get()));
+    assert(sent(large,large.claim(),keys,src.Get()));
     assert(large.peakBytes==(3840*2160+640*360)*4);
     D3D11_MAPPED_SUBRESOURCE earlyMap{};
     assert(large.mapOriginal(*early,earlyMap));
@@ -110,7 +112,7 @@ void testResize(ID3D11Device* dev){
         assert(q.init(dev,w,h,{17,9,bw,bh}));
         auto f=q.claim();
         assert(f && f->w==expectedW && f->h==expectedH);
-        assert(q.push(f,&keys[k],src.Get()));
+        assert(sent(q,f,&keys[k],src.Get()));
         return f;
     };
     auto a=enqueue(0,640,480,640,360);
@@ -152,7 +154,7 @@ void testOddFootprint(ID3D11Device* dev){
     assert(SUCCEEDED(dev->CreateTexture2D(&d,&data,&src)));
     assert(q.init(dev,w,h,{0,0,737,403}) && q.storedW==716 && q.storedH==403);
     int key{};
-    assert(q.push(q.claim(),&key,src.Get()));
+    assert(sent(q,q.claim(),&key,src.Get()));
     auto f=q.find(&key);
     assert(f && f->consumer->AcquireSync(1,500)==S_OK);
     d.Width=716;d.Height=403;d.Usage=D3D11_USAGE_STAGING;d.BindFlags=0;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
@@ -171,56 +173,52 @@ void testOddFootprint(ID3D11Device* dev){
     q.screen->Unmap(stage.Get(),0);
     puts("PASS: non-integer footprint matches the exact area average");
 }
-void testVisibility(){
-    Matrix world{},projection{};
-    for(unsigned i=0;i<4;++i)world.m[i][i]=1;
-    projection.m[0][0]=1.f/960;projection.m[1][1]=-1.f/540;
-    projection.m[3][3]=1;projection.m[2][3]=1.f/1024;
-    Crop crop{};
-    auto check=[&](float x,float y,float z,bool flipX=false,bool flipY=false){
-        world.m[3][0]=x;world.m[3][1]=y;world.m[3][2]=z;
-        return visiblePart(world,projection,200,100,flipX,flipY,crop);
+// A picture of the same size has to come through as it is, up to the width of 4K, and a much smaller one as the mean of
+// its area.
+void testBlit(ID3D11Device* dev){
+    ComPtr<ID3D11DeviceContext> dc;
+    dev->GetImmediateContext(&dc);
+    Blit blit;
+    assert(blit.init(dev));
+    const auto draw=[&](UINT w,UINT h,const std::vector<UINT>& pixels,UINT outW,UINT outH){
+        ComPtr<ID3D11Texture2D> from,to,stage;
+        ComPtr<ID3D11ShaderResourceView> view;
+        ComPtr<ID3D11RenderTargetView> target;
+        D3D11_TEXTURE2D_DESC d{w,h,1,1,DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_SHADER_RESOURCE};
+        const D3D11_SUBRESOURCE_DATA data{pixels.data(),4*w,0};
+        assert(SUCCEEDED(dev->CreateTexture2D(&d,&data,&from)) && SUCCEEDED(dev->CreateShaderResourceView(from.Get(),nullptr,&view)));
+        d.Width=outW;d.Height=outH;d.BindFlags=D3D11_BIND_RENDER_TARGET;
+        assert(SUCCEEDED(dev->CreateTexture2D(&d,nullptr,&to)) && SUCCEEDED(dev->CreateRenderTargetView(to.Get(),nullptr,&target)));
+        d.Usage=D3D11_USAGE_STAGING;d.BindFlags=0;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+        assert(SUCCEEDED(dev->CreateTexture2D(&d,nullptr,&stage)));
+        blit.draw(dc.Get(),target.Get(),view.Get(),{0,0,int(outW),int(outH)});
+        dc->CopyResource(stage.Get(),to.Get());
+        D3D11_MAPPED_SUBRESOURCE m{};
+        assert(SUCCEEDED(dc->Map(stage.Get(),0,D3D11_MAP_READ,0,&m)));
+        std::vector<UINT> out(size_t(outW)*outH);
+        for(UINT y=0;y<outH;y++)memcpy(&out[size_t(y)*outW],static_cast<BYTE*>(m.pData)+size_t(y)*m.RowPitch,outW*4);
+        dc->Unmap(stage.Get(),0);
+        return out;
     };
-    assert(check(0,0,0)==Visibility::full);
-    assert(check(-1080,0,0)==Visibility::outside && check(0,-600,0)==Visibility::outside);
-    assert(check(1061,0,0)!=Visibility::outside);
-    assert(check(960,540,0)==Visibility::partial && crop.left==0 && crop.top==0 &&
-           crop.right>=103 && crop.right<=105 && crop.bottom>=53 && crop.bottom<=55);
-    assert(check(960,540,0,true,true)==Visibility::partial && crop.right==200 &&
-           crop.bottom==100 && crop.left<=97 && crop.left>=95 && crop.top<=47 && crop.top>=45);
-    assert(check(0,0,-2000)==Visibility::outside && check(1200,0,1024)==Visibility::full);
-    projection.m[3][0]=-2000.f/960;
-    assert(check(0,0,0)==Visibility::outside && check(2000,0,0)==Visibility::full);
-    projection.m[3][0]=0;
-    world.m[0][2]=1;world.m[0][0]=0;
-    assert(check(0,0,-1024)==Visibility::partial && crop.left>90 && crop.right==200);
-    assert(check(NAN,0,0)==Visibility::full);
-    // Independently project sample points across tilted quads, including
-    // those with vertices on opposite sides of the camera.
-    unsigned visible=0,partial=0,outside=0;
-    for(int i=0;i<280;++i){
-        const float a=i*.37f,b=i*.8f;
-        world.m[0][0]=std::cos(a)*std::cos(b);world.m[0][1]=std::sin(a)*std::cos(b);
-        world.m[0][2]=std::sin(b);
-        world.m[1][0]=-std::sin(a);world.m[1][1]=std::cos(a);
-        bool fx=i&1,fy=i&2;
-        float xc=float((i*113)%2500-1250),yc=float((i*137)%1400-700),zc=float((i*59)%1900-1100);
-        auto result=check(xc,yc,zc,fx,fy);
-        partial+=result==Visibility::partial;outside+=result==Visibility::outside;
-        for(int v=0;v<100;v+=2)for(int u=0;u<200;u+=3){
-            auto x=(u+.5-100)*(fx?-1:1),y=(v+.5-50)*(fy?-1:1);
-            auto w=1+(zc+x*world.m[0][2])/1024;
-            if(w<=0 || std::abs((xc+x*world.m[0][0]+y*world.m[1][0])/w)>960 ||
-                       std::abs((yc+x*world.m[0][1]+y*world.m[1][1])/w)>540)continue;
-            ++visible;
-            assert(result!=Visibility::outside);
-            if(result==Visibility::full)continue;
-            assert(UINT(u)>=crop.left && UINT(u)<crop.right && UINT(v)>=crop.top && UINT(v)<crop.bottom);
-            for(auto plane:crop.planes)assert(plane.at(u+.5,v+.5)>=0);
+    std::mt19937 random(2);
+    for(UINT w:{1920u,3440u,3840u}){
+        std::vector<UINT> noise(size_t(w)*256);
+        for(auto& p:noise)p=random()|0xff000000;
+        assert(draw(w,256,noise,w,256)==noise);
+    }
+    std::vector<UINT> stripes(1920*1080);
+    for(size_t i=0;i<stripes.size();i++)stripes[i]=i%1920/7%2?0xffffffff:0xff000000;
+    for(UINT w:{716u,119u,61u}){
+        const UINT h=w*9/16;
+        const auto out=draw(1920,1080,stripes,w,h);
+        const double step=1920./w;
+        for(UINT x=0;x<w;x++){
+            double sum=0;
+            for(UINT t=UINT(x*step);t<1920 && t<(x+1)*step;t++)if(t/7%2)sum+=std::min((x+1)*step,t+1.)-std::max(x*step,double(t));
+            assert(std::abs(int(out[size_t(h/2)*w+x]&255)-sum/step*255)<=1.5);
         }
     }
-    assert(visible && partial && outside);
-    puts("PASS: screen edges, camera pan, flipped axes, eye-plane crossing and perspective samples");
+    puts("PASS: pictures drawn at their own size stay as they are, and small ones hold the mean of their area");
 }
 void testLanding(){
     // A pinhole camera 1024 away from the plane, like the host's. A row for each output.
@@ -350,6 +348,7 @@ void testShaders(){
     assert(!writesAll(nullptr,0));
     puts("PASS: shaders that leave pixels or channels alone are told apart");
 }
+ID3D11Texture2D* nowhere(){return nullptr;} // the painter keeps the picture in its own texture
 void testFigures(ID3D11Device* dev){
     FigurePainter painter;
     ComPtr<ID3D11DeviceContext> dc;
@@ -375,7 +374,7 @@ void testFigures(ID3D11Device* dev){
             if(i==2)output.BindFlags|=D3D11_BIND_UNORDERED_ACCESS;
             assert(SUCCEEDED(dev->CreateTexture2D(&output,nullptr,&external)));
             assert(painter.paint(dc.Get(),polygon.data,[&]{return external.Get();}));
-        }else assert(painter.paint(dc.Get(),polygon.data));
+        }else assert(painter.paint(dc.Get(),polygon.data,nowhere));
         D3D11_BOX box{0,0,0,9,9,1};
         dc->CopySubresourceRegion(stage.Get(),0,0,0,0,external?external.Get():painter.target.Get(),0,&box);
         D3D11_MAPPED_SUBRESOURCE m{};
@@ -384,6 +383,24 @@ void testFigures(ID3D11Device* dev){
             auto p=reinterpret_cast<const WORD*>(static_cast<BYTE*>(m.pData)+y*m.RowPitch)+4*x;
             WORD alpha=x+y<7?0x3c00:x+y==7?0x3800:0;
             assert(p[3]==alpha && p[0]==((i&1)?0:alpha) && !p[1] && !p[2]);
+        }
+        dc->Unmap(stage.Get(),0);
+    }
+    // An edge that is almost upright: it moves by a few units in the last place from row to row.
+    Outline steep(9,9,color);
+    steep.BeginFigure({2.3f,0},D2D1_FIGURE_BEGIN_FILLED);
+    D2D1_POINT_2F side[]={{2.3000026f,9},{9,9},{9,0}};
+    steep.AddLines(side,3);
+    steep.EndFigure(D2D1_FIGURE_END_CLOSED);
+    assert(SUCCEEDED(steep.Close()) && painter.paint(dc.Get(),steep.data,nowhere));
+    {
+        D3D11_BOX box{0,0,0,9,9,1};
+        dc->CopySubresourceRegion(stage.Get(),0,0,0,0,painter.target.Get(),0,&box);
+        D3D11_MAPPED_SUBRESOURCE m{};
+        assert(SUCCEEDED(dc->Map(stage.Get(),0,D3D11_MAP_READ,0,&m)));
+        for(UINT y=0;y<9;y++)for(UINT x=0;x<9;x++){
+            const auto alpha=DirectX::PackedVector::XMConvertHalfToFloat((reinterpret_cast<const WORD*>(static_cast<BYTE*>(m.pData)+y*m.RowPitch)+4*x)[3]);
+            assert(std::abs(alpha-(x<2?0:x==2?0.7f:1))<0.01f);
         }
         dc->Unmap(stage.Get(),0);
     }
@@ -401,7 +418,7 @@ void testFigures(ID3D11Device* dev){
         split.AddLines(&corner,1);
         split.EndFigure(D2D1_FIGURE_END_CLOSED);
         assert(SUCCEEDED(split.Close()) && split.data.count==count);
-        assert(painter.paint(dc.Get(),split.data));
+        assert(painter.paint(dc.Get(),split.data,nowhere));
         D3D11_BOX box{0,0,0,9,9,1};
         dc->CopySubresourceRegion(stage.Get(),0,0,0,0,painter.target.Get(),0,&box);
         D3D11_MAPPED_SUBRESOURCE m{};
@@ -411,24 +428,6 @@ void testFigures(ID3D11Device* dev){
             assert(p[0]==0x3c00 && p[3]==0x3c00);
         }
         dc->Unmap(stage.Get(),0);
-        // Partial dispatch must preserve source coordinates and erase the previous fill.
-        Crop clip{2,1,7,6,{{1,-1,0,0}}};
-        const bool canStream=painter.streaming;
-        for(int fallback=0;fallback<2;++fallback){
-            painter.streaming=painter.streaming && !fallback;
-            assert(painter.paint(dc.Get(),split.data,[]()->ID3D11Texture2D*{return nullptr;},&clip));
-            dc->CopySubresourceRegion(stage.Get(),0,0,0,0,painter.target.Get(),0,&box);
-            assert(SUCCEEDED(dc->Map(stage.Get(),0,D3D11_MAP_READ,0,&m)));
-            for(UINT y=0;y<9;y++)for(UINT x=0;x<9;x++){
-                auto p=reinterpret_cast<const WORD*>(static_cast<BYTE*>(m.pData)+y*m.RowPitch)+4*x;
-                bool inside=x>=2 && x<7 && y>=1 && y<6 && x>=y;
-                assert(p[0]==(inside?0x3c00:0) && p[3]==p[0]);
-            }
-            dc->Unmap(stage.Get(),0);
-        }
-        painter.streaming=canStream;
-        clip.right=10;
-        assert(!painter.paint(dc.Get(),split.data,[]()->ID3D11Texture2D*{return nullptr;},&clip));
     }
     assert(painter.capacity==128);
     FigurePainter host;
@@ -438,7 +437,7 @@ void testFigures(ID3D11Device* dev){
     host.immediate->CSSetConstantBuffers1(0,1,host.params.GetAddressOf(),&first,&count);
     dc->CSSetUnorderedAccessViews(0,1,host.view.GetAddressOf(),nullptr);
     polygon.data.width=257;
-    assert(painter.paint(dc.Get(),polygon.data) && painter.capacity==512);
+    assert(painter.paint(dc.Get(),polygon.data,nowhere) && painter.capacity==512);
     ComPtr<ID3D11Buffer> buffer;
     ComPtr<ID3D11ComputeShader> shader;
     ComPtr<ID3D11UnorderedAccessView> view;
@@ -451,7 +450,7 @@ void testFigures(ID3D11Device* dev){
     polygon.BeginFigure({1,1},D2D1_FIGURE_BEGIN_FILLED);
     assert(FAILED(polygon.Close()));
     polygon.data.width=1025;
-    assert(!painter.paint(dc.Get(),polygon.data));
+    assert(!painter.paint(dc.Get(),polygon.data,nowhere));
     Outline dense(1024,1024,color);
     dense.BeginFigure({0,0},D2D1_FIGURE_BEGIN_FILLED);
     for(UINT i=1;i<256;i++){
@@ -476,7 +475,7 @@ void testFigures(ID3D11Device* dev){
         Outline ring(9,9,color);
         std::vector<D2D1_POINT_2F> square{{2,2},{7,2},{7,7},{2,7},{2,2}};
         if(backwards)std::reverse(square.begin(),square.end());
-        assert(line(square,2,ring) && painter.paint(dc.Get(),ring.data));
+        assert(line(square,2,ring) && painter.paint(dc.Get(),ring.data,nowhere));
         const D3D11_BOX box{0,0,0,9,9,1};
         dc->CopySubresourceRegion(stage.Get(),0,0,0,0,painter.target.Get(),0,&box);
         D3D11_MAPPED_SUBRESOURCE m{};
@@ -540,7 +539,7 @@ void testTexts(ID3D11Device* dev){
     // Fractional edges, a hole, a transform and an opacity.
     begin();
     auto ring=polygon({box(4.25f,4,20,20.5f),{{8,8},{8,16},{16,16},{16,8}}});
-    assert(painter.draw(ring.Get(),still,red,{},0));
+    assert(painter.draw(ring.Get(),still,red,{},0) && painter.edges.size()==4); // without the level edges
     assert(painter.draw(polygon({box(0,0,4,2)}).Get(),{0,2,-2,0,40,10},half,{},0));
     read();
     assert(near_(4,10,0,.75f) && near_(4,10,3,.75f) && near_(6,6,0,1) && near_(10,20,3,.5f) && near_(12,12,3,0) && near_(3,10,3,0) && near_(20,10,3,0));
@@ -636,7 +635,7 @@ void testOutlines(){
 }
 void testTags(){
     TagPattern tag;
-    for(auto p:{L"^@[+-][BIS]+?>",L"^//(?:(?!<//)(.|\n))*?//>",L"^<\\?[^<>]*\\?>$",L"a",L"^(ab)*>",L"^a(b"})assert(!tag.load(p));
+    for(auto p:{L"^@[+-][BIS]+?>",L"^//(?:(?!<//)(.|\n))*?//>",L"^<\\?[^<>]*\\?>$",L"a",L"^(ab)*>",L"^a(b",L"^\\\\."})assert(!tag.load(p));
     std::mt19937 random(1);
     const std::wstring body=L"0123.,,,>>>+-*BISfFgwh#ab\n<\x5b57\x3042 ";
     size_t matched=0;
@@ -834,7 +833,7 @@ void testBuilds(){
         assert(Build::functions(Match::none).empty()==(version>="2.1.21"));
         if(version<"2.1.21"){
             older++;
-            assert(Build::functions(Match::none).size()<8 && Build::rva(0x29090)); // the rest is not lost with them
+            assert(Build::functions(Match::none).size()<10 && Build::rva(0x29090)); // the rest is not lost with them
             if(version.starts_with("2.1.18")){
                 assert(Build::match(0x28ba70)==Match::loose);
                 assert(Player::sound() && Player::at<0x3a8>()==0x3a8 && Player::at<0x4c8>()==0x478 && Player::at<0x4e0>()==0x490);
@@ -847,6 +846,25 @@ void testBuilds(){
         const bool grown=version>="2.1.24";
         assert((Build::match(0x1b9570)==Match::loose)==grown && Movie::sound() && Movie::at<0xc0>()==(grown?0xd0u:0xc0u));
         assert(Player::sound() && Player::at<0x4c8>()==0x4c8);
+        if(grown){
+            // If a function is gone, nothing else may take its place, but for the two that install() is sure of.
+            auto edited=image->copy();
+            std::vector<uint32_t> starts,sizes;
+            for(const auto& f:Known::functions){
+                starts.push_back(Build::rva(f.name));
+                const auto all=avihook::functions(*image);
+                sizes.push_back(std::find_if(all.begin(),all.end(),[&](auto& r){return r.BeginAddress==starts.back();})->EndAddress-starts.back());
+            }
+            for(size_t i=0;i<starts.size();i++){
+                const auto code=const_cast<uint8_t*>(edited.at(starts[i]));
+                memset(code,0x90,sizes[i]);
+                Build::find(edited);
+                const auto name=Known::functions[i].name;
+                assert(!Build::rva(name) || name==0x1f7d80 || name==0x29b930);
+                memcpy(code,image->at(starts[i]),sizes[i]);
+            }
+            Build::find(*image,true);
+        }
         if(version!="2.1.22")continue;
         assert(std::all_of(std::begin(Known::places),std::end(Known::places),[](auto& p){return Build::rva(p.name)==p.name;}));
         // A changed instruction takes this function away and no other. A changed member is found again.
@@ -958,11 +976,48 @@ void testTrace(ID3D11Device* dev){
     fs::remove(file,e);
     puts("PASS: commands counted and timed without changing the context, and the GPU followed");
 }
+// When the UI thread looks at the pictures again, and that sound which starts anew does not move the clock.
+void testShowTime(){
+    using preview::nextLook;
+    const double period=0.015;
+    // It comes just before the picture is due, and never later than the host would have come.
+    assert(std::abs(nextLook(0.0042,period)-0.0037)<1e-9);
+    assert(nextLook(0.3,period)==period);
+    // Late pictures follow at once, but the messages of the window get their turn in between.
+    assert(nextLook(-0.2,period)==0.0005 && nextLook(0,period)==0.0005 && nextLook(0.0006,period)==0.0005);
+    // Without a picture it asks again soon: the next one may be late already.
+    assert(nextLook({},period)==0.002);
+    // At 240 fps the host has to be called 60 times a second at least, since it orders four pieces of sound each time.
+    for(double fps:{24.,30.,60.,120.,240.}){
+        double now=0,frame=1;
+        int looks=0;
+        while(now<1){
+            now+=nextLook(frame/fps-now,period);
+            ++looks;
+            while(frame/fps<=now+0.001)++frame;
+        }
+        assert(looks*4>=fps*1.05 && looks>=60);
+    }
+    preview::StartGate gate;
+    assert(!gate.hold(-0.3,0) && !gate.hold(-0.1,0));  // filling the queue: the host may begin early
+    assert(!gate.hold(0.01,0) && !gate.hold(1.5,0));
+    assert(gate.hold(1.51,2.5) && gate.hold(2.4,2.5)); // the sound broke off and starts anew at 2.5
+    assert(!gate.hold(2.6,2.5));
+    assert(!gate.hold(0.7,1));                         // looped, or played from elsewhere: a start again
+    using preview::soundPieces;
+    assert(soundPieces(24,1)==1 && soundPieces(30,1)==1 && soundPieces(60000./1001,1)==2 && soundPieces(60,1)==2);
+    for(double speed:{0.5,1.,2.,4.})for(double fps:{60.,120.,144.,240.}){
+        const auto pieces=soundPieces(fps,speed);
+        assert(64*pieces/(fps*speed)>=2 || pieces==64);
+        assert(pieces==1 || 64*(pieces-1)/(fps*speed)<2);
+    }
+    puts("PASS: pictures are looked for in time, and sound that starts anew leaves the clock alone");
+}
 int main(){
+    testShowTime();
     testBuilds();
     testTags();
     testOutlines();
-    testVisibility();
     testLanding();
     testScripts();
     testRoom();
@@ -975,6 +1030,7 @@ int main(){
     testTrace(dev.Get());
     testFigures(dev.Get());
     testOddFootprint(dev.Get());
+    testBlit(dev.Get());
     testTexts(dev.Get());
     testModels(dev.Get());
 }

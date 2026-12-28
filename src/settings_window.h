@@ -3,19 +3,17 @@
 namespace nsb { // built in from ../NestedSceneBoost
 std::wstring install();
 void logFallbacks();
-const wchar_t* cacheIniPath();
-std::optional<uint64_t> cacheLimitBytes(const wchar_t* ini,bool useEnvironment);
-bool saveCacheLimit(std::optional<unsigned> mib);
 }
 namespace {
 // Why the built-in NestedSceneBoost is not running. Empty while it is.
 std::wstring nestedOff;
 void startNested(){
-    // A separate NestedSceneBoost.aux2 replaces the same functions. If it came first, leave them to it.
-    if(GetModuleHandleW(L"NestedSceneBoost.aux2")){nestedOff=L"別に導入した NestedSceneBoost.aux2 が動作しています";return;}
-    // Its pictures live in the host's cache and are released by code in here, so stay loaded.
+    // Its pictures live in the host's cache and are released by code in here, and Direct2D calls createPath() to the end,
+    // so stay loaded.
     HMODULE pin{};
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,reinterpret_cast<LPCWSTR>(&startNested),&pin);
+    // A separate NestedSceneBoost.aux2 replaces the same functions. If it came first, leave them to it.
+    if(GetModuleHandleW(L"NestedSceneBoost.aux2")){nestedOff=L"別に導入した NestedSceneBoost.aux2 が動作しています";return;}
     const auto step=nsb::install();
     if(!step.empty())nestedOff=L"この AviUtl2 では使えません 検査に失敗した項目: "+step;
 }
@@ -30,9 +28,9 @@ void showResult(HWND w){
     {std::lock_guard lock(gate);c=previous;}
     wchar_t text[640]=L"まだ再生していません";
     if(c.requests)swprintf_s(text,L"再生速度 %.2f fps　先読みサイズ %u × %u\nDirect3D 11 で表示 %llu / %llu 枚　表示失敗 %llu 枚　CPU への読み戻し %llu 枚\n"
-        L"図形　GPU %u 回　Direct2D %u 回　画面外で省略 %u 回　部分描画 %u 回\n文字　GPU %u 回　うち一部を Direct2D %u 回",
+        L"図形　GPU %u 回　Direct2D %u 回\n文字　GPU %u 回　うち一部を Direct2D %u 回",
         c.fps(),c.storedW,c.storedH,c.presented,c.displayed,c.missed,c.requests-c.sent+c.mapped,
-        c.shaderDraws,c.draws,c.culled,c.clipped,c.texts,c.mixedTexts);
+        c.shaderDraws,c.draws,c.texts,c.mixedTexts);
     SetDlgItemTextW(w,IDC_RESULT,text);
     if(!nestedOff.empty())SetDlgItemTextW(w,IDC_NESTED_NOTE,nestedOff.c_str());
 }
@@ -71,7 +69,7 @@ INT_PTR CALLBACK settingsDialog(HWND w,UINT message,WPARAM wp,LPARAM){
     if(message==WM_INITDIALOG){
         guessAgain=false;
         for(const auto& o:options)CheckDlgButton(w,o.id,o.chosen);
-        const auto limit=nsb::cacheLimitBytes(nsb::cacheIniPath(),false);
+        const auto limit=nsb::cacheLimit();
         CheckDlgButton(w,IDC_NESTED,!limit || *limit);
         SendDlgItemMessageW(w,IDC_LIMIT_MB,EM_SETLIMITTEXT,7,0);
         if(limit && *limit)SetDlgItemInt(w,IDC_LIMIT_MB,UINT(*limit>>20),FALSE);

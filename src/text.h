@@ -246,7 +246,8 @@ struct TextPainter {
         if(x+w>side){x=0;y+=row;row=0;}
         if(y+h>side){flush();x=y=row=0;dirty=true;}
         const float dx=x-x0,dy=y-y0;
-        for(auto e:scratch)edges.push_back({e.x0+dx,e.y0+dy,e.x1+dx,e.y1+dy,x1-pad+dx,radius});
+        // A level edge has no area beside it, so it only counts for the outline.
+        for(auto e:scratch)if(radius>0 || e.y0!=e.y1)edges.push_back({e.x0+dx,e.y0+dy,e.x1+dx,e.y1+dy,x1-pad+dx,radius});
         glyphs.push_back({x0,y0,x1,y1,dx,dy,width,height,fill,stroke});
         stroked|=radius>0;
         x+=w;row=std::max(row,h);

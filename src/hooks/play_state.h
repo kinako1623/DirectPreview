@@ -8,7 +8,7 @@
 #include "script_shaders.h"
 #include "texture_store.h"
 #include "vertices.h"
-#include "show_time.h"
+#include "sound.h"
 #include "playback.h"
 namespace {
 std::atomic<bool> keepViews{true};
@@ -59,7 +59,8 @@ void loadBench(){
 }
 bool viewsReady=false,scriptsReady=false;
 void onState(void*) {
-    bool playing=editor->get_edit_state()==EDIT_HANDLE::EDIT_STATE_PLAY;
+    const auto state=editor->get_edit_state();
+    const bool playing=state==EDIT_HANDLE::EDIT_STATE_PLAY;
     EDIT_INFO info{};
     if(playing && !csv.empty())editor->get_edit_info(&info,sizeof info);
     std::scoped_lock lock(gate,figureGate);
@@ -69,7 +70,7 @@ void onState(void*) {
     if(playing && (bench.commands || bench.counts))preview::commands.start(hostContext(),bench.counts,tscHz);
     watching=playing;
     preview::views.on=playing && keepViews && viewsReady;
-    roomy=keepRoom && createOriginal && editor->get_edit_state()!=EDIT_HANDLE::EDIT_STATE_EDIT;
+    roomy=keepRoom && createOriginal && state!=EDIT_HANDLE::EDIT_STATE_EDIT;
     if(!roomy)usualRoom();
     if(!playing && stats.requests) {
         previous=stats;
@@ -93,12 +94,6 @@ void onState(void*) {
              <<','<<gpuFigures.load()<<','<<stats.draws<<','<<stats.shaderDraws
              <<','<<(stats.displayed>1?stats.drift/(stats.displayed-1):0)<<','<<stats.longest
              <<','<<gpuTexts.load()<<','<<stats.texts<<','<<stats.mixedTexts<<'\n';
-            auto path=csv.parent_path()/"visibility064.csv";
-            bool first=!fs::exists(path,e) || fs::file_size(path,e)==0;
-            std::ofstream v(path,std::ios::app);
-            if(first)v<<"culled,clipped,camera_culled,camera_clipped,skipped_pixels\n";
-            v<<stats.culled<<','<<stats.clipped<<','<<stats.cameraCulled<<','
-             <<stats.cameraClipped<<','<<stats.skippedPixels<<'\n';
         }
     }
     preview::commands.asker=&cloning;
@@ -108,7 +103,6 @@ void onState(void*) {
         preview::views.clear();
         painter={};textPainter={};
         {std::lock_guard hold(movies.lock);movies.shown.clear();}
-        {std::lock_guard hold(lastRead.lock);lastRead.picture.reset();}
         {std::lock_guard hold(blocks.lock);blocks.clear();}
         models.clear(false);
         gpuClock.reset();

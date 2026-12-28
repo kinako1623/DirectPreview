@@ -11,9 +11,8 @@
 
 namespace nsb {
 
-std::optional<uint64_t> cacheLimitBytes(const wchar_t* iniPath, bool useEnvironment = true);
-const wchar_t* cacheIniPath();
-bool saveCacheLimit(std::optional<unsigned> mib);
+std::optional<uint64_t> cacheLimit(); // in bytes, none for the automatic one
+bool saveCacheLimit(std::optional<unsigned> mib); // holds until the end even if it cannot be saved
 
 class Budget {
 public:
@@ -32,10 +31,6 @@ public:
         std::lock_guard l(m_);
         limit_ = limit;
     }
-    uint64_t used() {
-        std::lock_guard l(m_);
-        return used_;
-    }
 
 private:
     std::mutex m_;
@@ -50,6 +45,12 @@ struct GpuImage {
 };
 
 extern std::atomic<uint64_t> transferred, returned;
+// Lets objects show the texture of a picture itself until something is about to write to it. Without it they get copies.
+struct Sharing {
+    bool (*add)(ID3D11Texture2D*) = nullptr;   // one user more, false if it must not be shared
+    bool (*leave)(ID3D11Texture2D*) = nullptr; // one user less, true while there are others
+};
+extern Sharing sharing;
 std::shared_ptr<void> makeGpuImage(ID3D11Texture2D* source, const Found& f, ID3D11Texture2D** finished = nullptr);
 bool isGpuImage(const void* image);
 

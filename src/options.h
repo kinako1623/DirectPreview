@@ -32,7 +32,7 @@ Option options[]{
     {IDC_VIEWS,L"ReuseViews",true,{&keepViews},[]{return viewsReady;},0,
         L"描画用テクスチャのビューを再生成せず使い回す。再生停止時に解放"},
     {IDC_YIELD,L"YieldWait",true,{&yieldWait},[]{return updateOriginal!=nullptr;},0,
-        L"次フレームの表示待機中、描画スレッドが完成したフレームを受け渡せるようになり、CPU 負荷を下げる"},
+        L"次フレームの表示時刻に合わせて画面を更新。待機中も描画スレッドが完成したフレームを受け渡せるようになり、CPU 負荷を下げる。音声を最大約 2 秒分先に渡し、途切れ防止"},
     {IDC_VERTICES,L"Vertices",true,{&freshVertices},[]{return positionsOriginal!=nullptr;},0,
         L"四角形の描画ごとの GPU 処理待機を省略。オブジェクト数や分割数が多いプロジェクトで効果的"},
     {IDC_ROOM,L"TextureCache",true,{&keepRoom},[]{return createOriginal!=nullptr;},0,
@@ -44,7 +44,7 @@ Option options[]{
     {IDC_PARTS,L"BlendParts",true,{&copyParts},[]{return objectOriginal!=nullptr;},0,
         L"「通常」以外の合成モードで画面全体ではなくオブジェクトが描画される範囲のみをコピー"},
     {IDC_SHARES,L"SharePictures",true,{&shareStills},[]{return cloneOriginal && sameSize;},0,
-        L"画像ファイルを毎フレームコピーせずエフェクトやスクリプトが書き込む直前までコピーを遅延させる"},
+        L"画像ファイルとシーンの映像を毎フレームコピーせずエフェクトやスクリプトが書き込む直前までコピーを遅延させる"},
     {IDC_LEND,L"ShareParts",true,{&lendCopies},[]{return makeOriginal!=nullptr;},IDC_SHARES,
         L"個別オブジェクトの分割時に同じ画像を個数分コピーしないようにする。仮想バッファへの合成時のコピーも抑制"},
     {IDC_READS,L"MovieReads",true,{&tradeReads},[]{return convertOriginal!=nullptr;},0,
@@ -68,7 +68,9 @@ void applyOptions(){
 }
 // Functions that are only similar may not do what we think. While they are in use, the settings file names this pair of
 // host and plugin. If the last run left it there, it did not end properly, and the same pair does not guess again.
+// Another AviUtl2 that is running already may have written that name, so only the first one keeps it.
 constexpr wchar_t guessing[]=L"Guessing",gaveUp[]=L"GuessFailed";
+HANDLE firstHere{};
 std::wstring pairName(){
     const auto image=reinterpret_cast<const BYTE*>(GetModuleHandleW(nullptr));
     const auto header=reinterpret_cast<const IMAGE_NT_HEADERS*>(image+reinterpret_cast<const IMAGE_DOS_HEADER*>(image)->e_lfanew);
@@ -92,15 +94,19 @@ void loadSettings(){
     settings=fs::path(file).replace_extension(L".ini");
     for(auto& o:options)o.chosen=GetPrivateProfileIntW(L"PreviewDirect",o.key,o.initial,settings.c_str())!=0;
     const auto pair=pairName();
-    if(note(guessing)==pair){
+    // Windows closes it with the program, however that ends. The others must not hold on to it.
+    firstHere=CreateMutexW(nullptr,FALSE,(L"PreviewDirect-"+std::to_wstring(std::hash<std::wstring>{}(settings.native()))).c_str());
+    if(firstHere && GetLastError()==ERROR_ALREADY_EXISTS)CloseHandle(std::exchange(firstHere,nullptr));
+    if(firstHere && note(guessing)==pair){
         setNote(gaveUp,pair.c_str());
         nsb::log(L"PreviewDirect: 近い関数を使った前回が正常に終了しなかったため、この AviUtl2 では使いません");
     }
-    if(!note(guessing).empty())setNote(guessing,nullptr);
+    if(firstHere && !note(guessing).empty())setNote(guessing,nullptr);
     noGuesses=note(gaveUp)==pair;
 }
 void markGuesses(bool running){
-    if(!host::Build::functions(avihook::Match::similar).empty())setNote(guessing,running?pairName().c_str():nullptr);
+    if(firstHere && !host::Build::functions(avihook::Match::similar).empty())setNote(guessing,running?pairName().c_str():nullptr);
+    if(firstHere && !running)CloseHandle(std::exchange(firstHere,nullptr));
 }
 bool saveSettings(){
     bool saved=!settings.empty();

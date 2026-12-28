@@ -153,8 +153,9 @@ public:
             if(best && c.score<=best->score) second=(std::max)(second,c.score);
             else {if(best) second=best->score;best=&c;}
         }
-        if(best && !only && best->score-second<lead) {
-            // Several are nearly the same. Count them off, if there are as many as there were.
+        if(best && !only && (f.family>1 || best->score-second<lead)) {
+            // Several are nearly the same, now or in the known build: the right one may have changed more than its twin.
+            // Count them off, if there are as many as there were.
             std::vector<const Candidate*> twins;
             for(const auto& c:found) if(c.score>=twin) twins.push_back(&c);
             best=twins.size()==f.family && fits(*twins[f.rank])?twins[f.rank]:nullptr;

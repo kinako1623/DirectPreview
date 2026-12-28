@@ -105,6 +105,13 @@ void* makeTextureHook(void* rb, const void* image) {
     at<int>(rb, f.resourceFormat) = format;
     const D3D11_TEXTURE2D_DESC desc{width, height, 1, 1, DXGI_FORMAT(format), {1, 0}, D3D11_USAGE_DEFAULT,
                                     D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET | D3D11_BIND_UNORDERED_ACCESS, 0, 0};
+    D3D11_TEXTURE2D_DESC own;
+    g->texture->GetDesc(&own);
+    if (sharing.add && !memcmp(&own, &desc, sizeof desc) && sharing.add(g->texture)) {
+        at<ID3D11Texture2D*>(rb, f.resourceTexture) = g->texture;
+        at<D3D11_TEXTURE2D_DESC>(rb, f.resourceTexture + 8) = desc;
+        return rb;
+    }
     reinterpret_cast<TextureCreate>(exe + f.textureCacheCreate)(static_cast<uint8_t*>(rb) + f.resourceTexture, &desc, nullptr, 0);
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> ctx;
@@ -152,13 +159,9 @@ std::wstring install() {
     if (!img) return L"exe";
     std::vector<Step> steps;
     auto found = findScene(*img, steps);
-    wchar_t failAt[64] = L"";
-    GetEnvironmentVariableW(L"NSB_FAIL_AT", failAt, 64);
     for (auto& s : steps) {
-        const bool forced = s.name == failAt;
-        log(L"NestedSceneBoost: %ls %ls  %ls", s.ok && !forced ? L"成功" : L"失敗", s.name.c_str(),
-            forced ? L"NSB_FAIL_AT で失敗とみなす" : s.detail.c_str());
-        if (!s.ok || forced) return s.name;
+        log(L"NestedSceneBoost: %ls %ls  %ls", s.ok ? L"成功" : L"失敗", s.name.c_str(), s.detail.c_str());
+        if (!s.ok) return s.name;
     }
     if (!found) return L"探索";
     return installSceneHooks(*found) ? L"" : L"差し替え";
