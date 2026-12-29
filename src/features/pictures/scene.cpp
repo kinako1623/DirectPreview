@@ -4,7 +4,7 @@
 #include "textures.h"
 #include "lookup.h"
 #include "scene.hooks.h"
-#include <dxgi.h>
+#include <dxgi1_4.h>
 #include <wrl/client.h>
 #include <algorithm>
 #include <atomic>
@@ -22,6 +22,25 @@ using Microsoft::WRL::ComPtr;
 namespace buffers { // in pictures.cpp. Objects show the picture of a scene itself until something is about to write to it
 bool share(ID3D11Texture2D*); // one user more, false if it must not be shared
 bool leave(ID3D11Texture2D*); // one user less, true while there are others
+}
+std::optional<uint64_t> readLimit(const wchar_t* key) {
+    wchar_t value[64]{};
+    constexpr DWORD capacity = _countof(value);
+    if (iniFile().empty()) return std::nullopt;
+    const DWORD length = GetPrivateProfileStringW(L"Cache", key, L"auto", value, capacity, iniFile().c_str());
+    if (length && length < capacity - 1) {
+        if (_wcsicmp(value, L"auto") == 0) return std::nullopt;
+        std::wstring_view text(value, length);
+        if (text.find_first_not_of(L"0123456789") == text.npos) {
+            uint64_t mb = std::wcstoull(value, nullptr, 10);
+            if (mb <= UINT32_MAX) return mb << 20;
+        }
+    }
+    host::log(L"%ls の指定が無効なため自動設定を使用します", key);
+    return std::nullopt;
+}
+bool writeLimit(const wchar_t* key, std::optional<unsigned> mib) {
+    return !iniFile().empty() && WritePrivateProfileStringW(L"Cache", key, mib ? std::to_wstring(*mib).c_str() : L"auto", iniFile().c_str());
 }
 // The picture of a nested scene stays on the GPU on its way into the host's cache and out of it again.
 namespace scene {
@@ -53,23 +72,6 @@ struct GpuImage {
     memories::Memory* memory() { return reinterpret_cast<memories::Memory*>(&picture()->data()); }
 };
 
-std::optional<uint64_t> cacheLimitBytes() {
-    wchar_t value[64]{};
-    constexpr DWORD capacity = _countof(value);
-    if (iniFile().empty()) return std::nullopt;
-    const DWORD length = GetPrivateProfileStringW(L"Cache", L"LimitMB", L"auto", value, capacity, iniFile().c_str());
-    if (length && length < capacity - 1) {
-        if (_wcsicmp(value, L"auto") == 0) return std::nullopt;
-        std::wstring_view text(value, length);
-        if (text.find_first_not_of(L"0123456789") == text.npos) {
-            uint64_t mb = std::wcstoull(value, nullptr, 10);
-            if (mb <= UINT32_MAX) return mb << 20;
-        }
-    }
-    host::log(L"GPU画像の上限指定が無効なため自動設定を使用します");
-    return std::nullopt;
-}
-
 std::shared_mutex& issuedMutex() { // faster than std::mutex
     static auto* m = new std::shared_mutex;
     return *m;
@@ -85,7 +87,7 @@ uint64_t automaticLimit = 0;
 Budget* activeBudget = nullptr;
 
 std::optional<uint64_t>& chosenLimit() {
-    static auto limit = cacheLimitBytes();
+    static auto limit = readLimit(L"LimitMB");
     return limit;
 }
 
@@ -136,11 +138,15 @@ Budget& budgetFor(ID3D11Device* dev) {
     static Budget* budget = [dev] {
         ComPtr<IDXGIDevice> dxgi;
         ComPtr<IDXGIAdapter> adapter;
+        ComPtr<IDXGIAdapter3> memory;
         DXGI_ADAPTER_DESC desc{};
-        if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&dxgi))) && SUCCEEDED(dxgi->GetAdapter(&adapter)))
+        DXGI_QUERY_VIDEO_MEMORY_INFO info{}; // a GPU that is part of the CPU has little memory of its own, but Windows grants it more
+        if (SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&dxgi))) && SUCCEEDED(dxgi->GetAdapter(&adapter))) {
             adapter->GetDesc(&desc);
+            if (SUCCEEDED(adapter.As(&memory))) memory->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info);
+        }
         std::lock_guard lock(settingsMutex);
-        automaticLimit = desc.DedicatedVideoMemory / 4;
+        automaticLimit = std::max<uint64_t>(desc.DedicatedVideoMemory, info.Budget) / 4;
         activeBudget = new Budget;
         applyLimit();
         return activeBudget;
@@ -313,11 +319,10 @@ std::optional<uint64_t> cacheLimit() {
 }
 
 bool saveCacheLimit(std::optional<unsigned> mib) {
-    auto value = mib ? std::to_wstring(*mib) : L"auto";
     std::lock_guard lock(settingsMutex);
     chosenLimit() = mib ? std::optional(uint64_t(*mib) << 20) : std::nullopt;
     if (activeBudget) applyLimit();
-    return !iniFile().empty() && WritePrivateProfileStringW(L"Cache", L"LimitMB", value.c_str(), iniFile().c_str());
+    return writeLimit(L"LimitMB", mib);
 }
 
 uint64_t drawn(Drawn* self) {

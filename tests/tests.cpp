@@ -73,10 +73,16 @@ void testQueue(ID3D11Device* dev){
     assert(std::count_if(q.slots.begin(),q.slots.end(),[](auto& f){return f.view!=nullptr;})==4); // and the one taken ahead
     for(auto key:{keys,keys+1,keys+2})show(key);
     puts("PASS: separate D3D11 devices, shared RGBA, skipped frame, reuse and fit");
-    assert(q.fence && q.pushed==30 && !q.before(30).fence && Mark{}.passed());
+    q.dropFree();
+    assert(std::none_of(q.slots.begin(),q.slots.end(),[](auto& f){return f.view!=nullptr;}));
+    q.forget(keys);
+    assert(sent(q,q.claim(),keys,src.Get()));
+    q.dropFree(); // but not what the host is still going to show
+    show(keys);
+    assert(q.fence && q.pushed==31 && !q.before(31).fence && Mark{}.passed());
     for(UINT64 behind:{1,0}){
         const auto mark=q.before(behind);
-        assert(mark.fence && mark.value==30-behind);
+        assert(mark.fence && mark.value==31-behind);
         mark.wait();
         assert(mark.passed());
     }
@@ -396,7 +402,25 @@ void testRoom(){
         // Sizes that come back are kept in no more room than they need. Sizes that never do get none.
         assert(same?!made && limit<=(90<<20):limit==(40<<20));
     }
-    puts("PASS: the store of textures grows only by what comes back");
+    // After a heavy part the store has to hold only what comes back to it now. Sizes that take turns all count.
+    Room used;
+    std::array<int,30> textures{};
+    const D3D11_TEXTURE2D_DESC d{1024,1024,1,1,DXGI_FORMAT_R16G16B16A16_FLOAT,{1,0}};
+    uint64_t now=10000;
+    std::vector<uint64_t> told;
+    const auto play=[&](size_t from,size_t count,UINT frames,UINT ms=20){
+        told.clear();
+        for(UINT frame=0;frame<frames;frame++)
+            for(size_t i=from+frame%2;i<from+count;i+=2,now+=ms*2/count)if(const auto need=used.needed(&textures[i],d,now))told.push_back(*need>>20);
+    };
+    play(0,20,151);
+    assert(told==std::vector<uint64_t>({160,160,160}));
+    play(0,10,150);
+    assert(told==std::vector<uint64_t>({160,120,80}));
+    now+=2000; // the store was as small as usual in between
+    play(20,10,10,400);
+    assert(told==std::vector<uint64_t>({80,80,80}));
+    puts("PASS: the store of textures grows only by what comes back, and shrinks to what is in use");
 }
 // Only a shader that replaces the whole pixel may draw to a picture with unknown contents.
 void testShaders(){
@@ -1084,6 +1108,22 @@ void testModels(ID3D11Device* dev){
     modelBytes+=mostModelBytes;
     assert(!models.get(huge,sizeof(Material)));
     modelBytes-=mostModelBytes;
+    // Points after the last triangle are left out, or the buffer would not be known as the one for that many.
+    auto odd=std::make_shared<std::vector<Material>>(1);
+    (*odd)[0].vertices.resize(8);
+    const auto shown=models.get(odd,sizeof(Material));
+    HostList short_{functions+1,convert((*odd)[0].vertices.data(),(*odd)[0].vertices.data()+3,false)};
+    bool right=true;
+    const auto whole=shown->list(0,&short_,false,[]{return modelContext.Get();},right);
+    BYTE* ends[2];
+    memcpy(ends,static_cast<BYTE*>(whole.get())+8,sizeof ends);
+    assert(right && ends[1]-ends[0]==6*sizeof(HostVertex));
+    void* swapped[2]; // a broken model
+    memcpy(swapped,(*huge).data(),sizeof swapped);std::swap(swapped[0],swapped[1]);
+    memcpy(static_cast<void*>((*huge).data()),swapped,sizeof swapped);
+    assert(!models.get(huge,sizeof(Material)));
+    std::swap(swapped[0],swapped[1]);
+    memcpy(static_cast<void*>((*huge).data()),swapped,sizeof swapped);
     modelContext->ClearState();modelContext->Flush();modelContext.Reset();
     puts("PASS: model vertices converted like the host, sent once and released with the model");
 }
@@ -1296,7 +1336,18 @@ template<int library>void testScripts(const wchar_t* file){
     }
     VirtualFree(pages,0,MEM_RELEASE);
     Kept::forget(L);close(L);
-    for(int i=0;i<600;i++)for(int j=0;j<2;j++){const auto s="local a=1.5;return a+"+std::to_string(i);assert(run(R,s,true)==run(R,s,false));} // more than are kept
+    // Many that differ only at the end of a long path are told apart at once, and none is parsed again.
+    scripts::ScriptText one,two;
+    const auto path="local a=1.5;local file=\""+std::string(200,'x');
+    const std::string first=path+"1\";return file..a",other=path+"2\";return file..a";
+    one.read(first.c_str());two.read(other.c_str());
+    assert(one.hash()!=two.hash());
+    for(int round=0;round<3;round++){
+        const auto from=Kept::parsed.load();
+        for(int i=0;i<600;i++){const auto s=path+std::to_string(i)+"\";return file..a";assert(run(R,s,true)==run(R,s,false));}
+        assert(Kept::parsed-from==(round<2?600:0));
+    }
+    for(int i=0;i<1100;i++)for(int j=0;j<2;j++){const auto s="local a=1.5;return a+"+std::to_string(i);assert(run(R,s,true)==run(R,s,false));} // more than are kept
     Kept::forget(R);close(R);
     printf("PASS: scripts run from their parsed form with the settings of each time in %ls\n",file);
 }
@@ -1359,6 +1410,8 @@ void testShowTime(){
     assert(nextLook(-0.2,period)==0.0005 && nextLook(0,period)==0.0005 && nextLook(0.0006,period)==0.0005);
     // Without a picture it asks again soon: the next one may be late already.
     assert(nextLook({},period)==0.002);
+    // Soon, to show a picture once the GPU has finished it.
+    assert(nextLook(0.3,period,true)==0.0005 && nextLook({},period,true)==0.0005);
     // At 240 fps the host has to be called 60 times a second at least, since it orders four pieces of sound each time.
     for(double fps:{24.,30.,60.,120.,240.}){
         double now=0,frame=1;
@@ -1396,8 +1449,18 @@ void testTeardown(ID3D11Device* dev){
         std::optional<Playback> play{std::in_place};
         int key{};
         assert(play->queue.init(dev,320,240) && sent(play->queue,play->queue.claim(),&key,picture.Get()));
-        assert(play->screen.draw(play->queue,*play->queue.find(&key),parent,{0,0,320,240},{0,0,320,240}));
-        const auto child=play->screen.child;
+        auto& screen=play->screen;
+        assert(screen.draw(play->queue,*play->queue.find(&key),parent,{0,0,320,240},{0,0,320,240}));
+        const auto child=screen.child;
+        // It shows only with present(), which the next picture calls if nobody has.
+        assert(screen.waits && !(GetWindowLongW(child,GWL_STYLE)&WS_VISIBLE) && !play->queue.find(&key));
+        screen.finished.wait();
+        assert(screen.finished.passed() && screen.present() && !screen.waits && GetWindowLongW(child,GWL_STYLE)&WS_VISIBLE);
+        for(int i=0;i<3;i++){
+            assert(sent(play->queue,play->queue.claim(),&key,picture.Get()));
+            assert(screen.draw(play->queue,*play->queue.find(&key),parent,{0,0,320-i*20,240},{0,0,320-i*20,240}) && screen.waits);
+        }
+        assert(screen.bounds.w==300); // the second one, not yet the third
         ComPtr<ID3D11Device> own=play->queue.dst;
         const auto end=[&]{play.emplace();};
         if(elsewhere)std::thread(end).join();else end();

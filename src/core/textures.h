@@ -4,7 +4,9 @@
 #include <atomic>
 #include <mutex>
 #include <shared_mutex>
+#include <optional>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include "lookup.h"
 
@@ -114,17 +116,34 @@ public:
         const auto found=seen.find(key(d));
         return found!=seen.end() && now-found->second<=moment?bytes(d):0;
     }
+    // While the store may hold more than usual: how much of it was in use. That is what the textures take that came back to
+    // it in the last second, or in the one before if that was more. Tells it once a second. Must be longer than any frame,
+    // or the store gets too small for the frame and is not told to grow again.
+    static constexpr uint64_t span=1000;
+    std::optional<uint64_t> needed(const void* texture,const D3D11_TEXTURE2D_DESC& d,uint64_t now){
+        std::lock_guard hold(lock);
+        std::optional<uint64_t> most;
+        if(now-began>=span){
+            const bool fresh=now-began>=2*span; // it has just grown
+            if(!fresh)most=std::max(earlier,sum);
+            earlier=fresh?0:sum;sum=0;came.clear();began=now;
+        }
+        if(came.insert(texture).second)sum+=bytes(d);
+        return most;
+    }
     template<class Ask>uint64_t most(Ask ask,uint64_t now){ // asks once a second
         std::lock_guard hold(lock);
         if(!limit || now-asked>=1000){limit=ask();asked=now;}
         return limit;
     }
-    void clear(){std::lock_guard hold(lock);seen.clear();lastDrop=0;limit=0;}
+    void clear(){std::lock_guard hold(lock);seen.clear();came.clear();lastDrop=0;limit=began=0;}
 private:
     std::shared_mutex lock;
     std::unordered_map<uint64_t,uint64_t,decltype([](uint64_t key){return size_t(key>>32);})> seen;
     std::atomic<uint64_t> lastDrop{0};
     uint64_t limit=0,asked=0;
+    std::unordered_set<const void*,AddressHash> came;
+    uint64_t began=0,sum=0,earlier=0;
     bool recent(uint64_t now) const {const uint64_t at=lastDrop;return at && now-at<=moment;}
     static uint64_t key(const D3D11_TEXTURE2D_DESC& d){
         const auto two=[](UINT a,UINT b){return a|uint64_t(b)<<32;};

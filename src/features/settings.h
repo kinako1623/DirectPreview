@@ -30,3 +30,4 @@
 #define IDC_ALL_ON 1106
 #define IDC_ALL_OFF 1107
 #define IDC_DEFAULTS 1108
+#define IDC_ROOM_MB 1109

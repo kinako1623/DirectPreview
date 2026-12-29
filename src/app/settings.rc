@@ -40,7 +40,9 @@ BEGIN
     LTEXT "MiB　空欄は専用 VRAM 25%", -1, 375, 138, 122, 10
     LTEXT "停止中の編集画面にも使用。", IDC_NESTED_NOTE, 280, 151, 216, 10
     AUTOCHECKBOX "頂点バッファの書き換え待機を省略", IDC_VERTICES, 268, 162, 228, 12, WS_TABSTOP | BS_NOTIFY
-    AUTOCHECKBOX "VRAM リソースキャッシュを必要時に広げる", IDC_ROOM, 268, 174, 228, 12, WS_TABSTOP | BS_NOTIFY
+    AUTOCHECKBOX "VRAM リソースキャッシュを必要時に広げる", IDC_ROOM, 268, 174, 134, 12, WS_TABSTOP | BS_NOTIFY
+    EDITTEXT IDC_ROOM_MB, 404, 173, 42, 13, ES_NUMBER | ES_RIGHT | ES_AUTOHSCROLL
+    LTEXT "MiB まで", -1, 450, 175, 36, 10
     AUTOCHECKBOX "解析済みのスクリプトの再利用", IDC_SCRIPTS, 268, 186, 228, 12, WS_TABSTOP | BS_NOTIFY
     AUTOCHECKBOX "スクリプトのシェーダーによる画像コピーを省略", IDC_SOURCES, 268, 198, 228, 12, WS_TABSTOP | BS_NOTIFY
     AUTOCHECKBOX "合成モードのコピーを描画範囲に制限", IDC_PARTS, 268, 210, 228, 12, WS_TABSTOP | BS_NOTIFY
@@ -60,8 +62,8 @@ END
 STRINGTABLE
 BEGIN
     IDC_DIRECT L"描画した映像を CPU に読み戻さず GPU から直接表示。オフにすると AviUtl2 標準の表示に戻り、図形と文字の GPU 描画、先行描画の制限、書き出しへの適用も無効になる"
-    IDC_FIGURES L"円や多角形などを Direct2D ではなくコンピュートシェーダーで描画。プレビュー時のGPU負荷が上昇し、標準描画とは輪郭の滑らかさが若干異なるが、編集画面は標準のまま"
-    IDC_STROKES L"ライン幅を指定した図形もコンピュートシェーダーで描画"
+    IDC_FIGURES L"円や多角形などを Direct2D ではなく GPU シェーダーで描画。プレビュー時のGPU負荷が上昇し、標準描画とは輪郭の滑らかさが若干異なるが、編集画面は標準のまま"
+    IDC_STROKES L"ライン幅を指定した図形も GPU シェーダーで描画"
     IDC_TEXTS L"文字を Direct2D ではなく GPU シェーダーで描画。プレビュー時のGPU負荷が上昇し、標準描画とは輪郭の滑らかさが若干異なるが、編集画面は標準のまま"
     IDC_PACE L"GPU 処理が追いつかないプロジェクトで描画が先行しすぎて表示が止まるのを防止"
     IDC_EXPORT L"図形と文字の GPU 描画など、再生中だけの高速化を書き出しでも使用。すべての出力プラグインが対象で、図形と文字の輪郭の滑らかさが標準の書き出しと若干異なる"
@@ -70,7 +72,7 @@ BEGIN
     IDC_VIEWS L"描画用テクスチャのビューを再生成せず使い回す。再生停止時に解放"
     IDC_YIELD L"次フレームの表示時刻に合わせて画面を更新。待機中も描画スレッドが完成したフレームを受け渡せるようになり、CPU 負荷を下げる。音声を最大約 2 秒分先に渡し、途切れ防止"
     IDC_VERTICES L"四角形の描画ごとの GPU 処理待機を省略。オブジェクト数や分割数が多いプロジェクトで効果的"
-    IDC_ROOM L"上限不足でテクスチャの再生成が発生しているときのみ、OS が割り当てる VRAM の半分まで再生・書き出し中の上限を拡張"
+    IDC_ROOM L"上限不足でテクスチャの再生成が発生しているときのみ、再生・書き出し中の上限を拡張し、使わなくなった分は AviUtl2 の設定値まで縮小。広げた分は再生の停止時に解放。右の欄は AviUtl2 の「キャッシュサイズの設定」の値を含む合計で、それ以下では広がらない。空欄は OS が割り当てる VRAM の 50%"
     IDC_SCRIPTS L"設定値のみが異なるスクリプトの再解析を省略し、解析済みの関数に値を渡して実行"
     IDC_SOURCES L"全画素を書き換えるシェーダーにおいて、obj.pixelshader で同一画像を参照しつつ上書きする際、画像全体のコピーを省略"
     IDC_PARTS L"「通常」以外の合成モードで画面全体ではなくオブジェクトが描画される範囲のみをコピー"

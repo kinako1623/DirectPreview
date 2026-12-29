@@ -38,10 +38,11 @@ inline Rect viewport(Rect box,UINT sourceW,UINT sourceH,UINT frameW,UINT frameH)
     return {0,0,box.w,box.h};
 }
 // Seconds until the UI thread looks at the pictures again, once it has shown what was due. left: until the next picture
-// is due, below zero if it is late. period: how often the host would look by itself.
-inline double nextLook(std::optional<double> left,double period){
+// is due, below zero if it is late. period: how often the host would look by itself. unfinished: the GPU still draws the one
+// that was due.
+inline double nextLook(std::optional<double> left,double period,bool unfinished=false){
     constexpr double early=0.0005; // also leaves the messages of the window their turn
-    return left?std::clamp(*left-early,early,period):0.002;
+    return unfinished?early:left?std::clamp(*left-early,early,period):0.002;
 }
 // The host sets its clock to the start of the playback when enough pictures are there. When the sound breaks off, it
 // takes the time at which the sound starts again for such a start, and the clock leaps ahead by up to a second.
@@ -190,6 +191,8 @@ struct Queue {
         // The player may discard late frames without presenting them. Making another texture takes longer than using it again.
         if(auto f=find(key)){f->key=nullptr;f->skipped=true;}
     }
+    // No picture goes through here until the panel can take one again.
+    void dropFree(){for(auto& f:slots)if(!f.key)f={};}
     Frame* claim() {
         full=false;
         Frame *empty=nullptr,*free=nullptr;
@@ -259,13 +262,16 @@ struct Queue {
 };
 struct Screen {
     HWND child{};
-    Rect bounds{};
+    Rect bounds{},place{};
     UINT width{},height{};
+    Mark finished;    // of the picture that present() has yet to show
+    bool waits=false; // whether there is one
     ComPtr<IDXGISwapChain1> chain;
     ComPtr<ID3D11RenderTargetView> target;
     Blit blit;
     ~Screen(){if(child)close();} // the empty one that close() assigns has no window
     void hide(){
+        waits=false;
         if(child && IsWindow(child))ShowWindow(child,SW_HIDE); // now, or it would hide the next frame
     }
     void close(){
@@ -296,7 +302,9 @@ struct Screen {
         width=r.w;height=r.h;
         return true;
     }
+    // Draws it to the window. Call present() when the GPU has finished it, because Present() keeps the thread until then.
     bool draw(Queue& q,Frame& f,HWND parent,Rect r,Rect area) {
+        if(waits && !present())return false;
         auto dc=q.screen.Get();
         if(!chain){
             close(); // a failed attempt may have left its window behind
@@ -323,14 +331,21 @@ struct Screen {
         }
         blit.draw(dc,target.Get(),f.view.Get(),f.w,f.h,area);
         if(FAILED(f.consumer->ReleaseSync(0)))return false;
+        f.key=nullptr;
+        place=r;
+        finished={q.fence,f.pushed};
+        waits=true;
+        return true;
+    }
+    bool present(){
+        waits=false;
         BENCH(timeline.add("present_begin");)
         if(FAILED(chain->Present(0,0)))return false;
         BENCH(timeline.add("present_end");)
-        if(!IsWindowVisible(child) || memcmp(&r,&bounds,sizeof r)){
-            if(!SetWindowPos(child,HWND_TOP,r.x,r.y,r.w,r.h,SWP_NOACTIVATE|SWP_SHOWWINDOW))return false;
-            bounds=r;
+        if(!IsWindowVisible(child) || memcmp(&place,&bounds,sizeof place)){
+            if(!SetWindowPos(child,HWND_TOP,place.x,place.y,place.w,place.h,SWP_NOACTIVATE|SWP_SHOWWINDOW))return false;
+            bounds=place;
         }
-        f.key=nullptr;
         return true;
     }
 };

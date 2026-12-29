@@ -176,20 +176,43 @@ const Feature feature{.add=add,.settings=settings};
 }
 namespace buffers {
 std::atomic<bool> keepViews{true},keepRoom{true},roomy{false}; // roomy: while the host plays or saves
+uint64_t usualLimit(){return uint64_t(std::max(kept()->limit(),0))<<20;} // what the user has set in the host
+// Gives back what a heavier part of the playback has needed, but never less than the usual limit.
+void narrow(uint64_t need){
+    auto& store=kept()->store();
+    if(lock(&store))return;
+    const auto before=store.used();
+    if(const auto limit=std::max(need,usualLimit());roomy && limit<store.limit()){store.limit()=limit;evict(&store);} // see createTexture()
+    const auto gone=before-store.used();
+    unlock(&store);
+    if(gone && preview::views.on)preview::views.released(gone);
+}
 uint64_t releaseTexture(Held* at,void* b,double c,double d){
     if(!at->texture())return original::releaseTexture(at,b,c,d);
     if(shares.leave(at->texture()))return std::exchange(at->texture(),nullptr)->Release();
     if(!preview::views.on && !roomy)return original::releaseTexture(at,b,c,d);
     // What the host's store of released textures does not take or drops for it is gone.
     const auto desc=at->desc();
+    const auto texture=at->texture();
     const auto before=kept()->store().used();
     const auto result=original::releaseTexture(at,b,c,d);
     const auto gone=int64_t(before+preview::Room::bytes(desc)-kept()->store().used());
     if(gone>0 && preview::views.on)preview::views.released(gone);
-    if(roomy)preview::room.released(desc,gone>0,GetTickCount64());
+    if(roomy){
+        const auto now=GetTickCount64();
+        preview::room.released(desc,gone>0,now);
+        if(kept()->store().limit()>usualLimit())if(const auto need=preview::room.needed(texture,desc,now))narrow(*need);
+    }
     return result;
 }
-// Up to half of the video memory Windows grants the process. The setting itself stays as it is.
+std::atomic<uint64_t>& chosenRoom(){static std::atomic<uint64_t> bytes=readLimit(L"TextureLimitMB").value_or(0);return bytes;}
+uint64_t roomLimit(){return chosenRoom();}
+bool saveRoomLimit(unsigned mib){
+    chosenRoom()=uint64_t(mib)<<20;
+    return writeLimit(L"TextureLimitMB",mib?std::optional(mib):std::nullopt);
+}
+// Up to what the user has set, or a part of the video memory that Windows grants the process. The setting of the host itself
+// stays as it is.
 uint64_t mostRoom(ID3D11DeviceContext* context){
     using Microsoft::WRL::ComPtr;
     ComPtr<ID3D11Device> device;ComPtr<IDXGIDevice> dxgi;ComPtr<IDXGIAdapter> adapter;ComPtr<IDXGIAdapter3> memory;
@@ -197,22 +220,43 @@ uint64_t mostRoom(ID3D11DeviceContext* context){
     context->GetDevice(&device);
     if(FAILED(device.As(&dxgi)) || FAILED(dxgi->GetAdapter(&adapter)) || FAILED(adapter.As(&memory)) ||
        FAILED(memory->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&info)))return 0;
-    return info.Budget/2;
+    const auto chosen=roomLimit();
+    return chosen?std::min(chosen,info.Budget):info.Budget/2;
+}
+// Back to the host's own limit. It would drop what is over it only with the next texture that it releases.
+void usualRoom(){
+    preview::room.clear();
+    if(!added || !kept())return;
+    auto& store=kept()->store();
+    if(lock(&store))return;
+    store.limit()=usualLimit();
+    evict(&store);
+    unlock(&store);
+}
+std::mutex turns; // the render thread may find the end of a playback while the next one begins on the thread for events
+void settle(){
+    std::lock_guard hold(turns);
+    if(!roomy || editor->get_edit_state()!=EDIT_HANDLE::EDIT_STATE_EDIT)return;
+    roomy=false;
+    usualRoom();
+    preview::views.on=false;
+    preview::views.clear();
 }
 void createTexture(Held* at,const D3D11_TEXTURE2D_DESC* wanted,const void* data,double d){
+    // What a playback has kept leaves the memory only with the next commands to the GPU. The host draws the picture that stands
+    // still, on this thread, before it tells of the end, and often nothing after that.
+    if(roomy && editor && editor->get_edit_state()==EDIT_HANDLE::EDIT_STATE_EDIT)settle();
     const auto desc=*wanted;
     const auto before=kept()->store().used();
     original::createTexture(at,wanted,data,d);
     if(!roomy || kept()->store().used()<before)return; // one was there
     const auto more=preview::room.missed(desc,GetTickCount64());
     if(!more)return;
-    std::atomic_ref limit(kept()->store().limit());
-    const auto now=limit.load();
-    if(now && now+more<=preview::room.most([]{return mostRoom(hostContext());},GetTickCount64()))limit=now+more;
-}
-void usualRoom(){
-    preview::room.clear();
-    if(added && kept())std::atomic_ref(kept()->store().limit())=uint64_t(std::max(kept()->limit(),0))<<20;
+    const auto most=preview::room.most([]{return mostRoom(hostContext());},GetTickCount64());
+    auto& store=kept()->store();
+    if(lock(&store))return;
+    if(roomy && store.limit() && store.limit()+more<=most)store.limit()+=more; // or usualRoom() has been here in between
+    unlock(&store);
 }
 void resourceView(FigureBuffer* b,void* x,void* y,void* z){
     preview::views.get(b->texture(),&b->resource(),[&](auto){original::resourceView(b,x,y,z);});
@@ -236,6 +280,7 @@ Setting settings[]{
     {IDC_ROOM,L"TextureCache",{{"room",&keepRoom}},[]{return added;}},
 };
 void turn(bool playing,bool editing){
+    std::lock_guard hold(turns);
     preview::views.on=playing && keepViews && added;
     roomy=keepRoom && added && !editing;
     if(!roomy)usualRoom();

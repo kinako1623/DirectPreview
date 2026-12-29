@@ -13,6 +13,7 @@ void enableChecks(HWND w){
     });
     EnableWindow(GetDlgItem(w,IDC_NESTED),!scenesOff());
     EnableWindow(GetDlgItem(w,IDC_LIMIT_MB),!scenesOff() && IsDlgButtonChecked(w,IDC_NESTED));
+    EnableWindow(GetDlgItem(w,IDC_ROOM_MB),usable(*setting(IDC_ROOM)) && IsDlgButtonChecked(w,IDC_ROOM));
 }
 void showResult(HWND w){
     Result r;
@@ -38,15 +39,18 @@ void describe(HWND w,int id){
     SetDlgItemTextW(w,IDC_HINT,text.c_str());
 }
 bool guessAgain=false; // after the next start, although it went wrong before
-// False if the VRAM limit is not a number the user could mean.
-bool applyChecks(HWND w){
-    std::optional<unsigned> limit; // none for the automatic one
-    if(!IsDlgButtonChecked(w,IDC_NESTED))limit=0;
-    else if(GetWindowTextLengthW(GetDlgItem(w,IDC_LIMIT_MB))){
+// Returns the VRAM limit that is not a number the user could mean, or 0.
+int applyChecks(HWND w){
+    std::optional<unsigned> limit,room; // none for the automatic one
+    const auto read=[&](int id,std::optional<unsigned>& to){
+        if(!GetWindowTextLengthW(GetDlgItem(w,id)))return true;
         BOOL valid{};
-        limit=GetDlgItemInt(w,IDC_LIMIT_MB,&valid,FALSE);
-        if(!valid || !*limit)return false;
-    }
+        to=GetDlgItemInt(w,id,&valid,FALSE);
+        return valid && *to;
+    };
+    if(!IsDlgButtonChecked(w,IDC_NESTED))limit=0;
+    else if(!read(IDC_LIMIT_MB,limit))return IDC_LIMIT_MB;
+    if(!read(IDC_ROOM_MB,room) && IsDlgButtonChecked(w,IDC_ROOM))return IDC_ROOM_MB;
     {
         std::lock_guard lock(turning);
         eachSetting([&](auto& s){s.chosen=IsDlgButtonChecked(w,s.id)!=0;});
@@ -55,9 +59,10 @@ bool applyChecks(HWND w){
     if(guessAgain)setNote(gaveUp,nullptr);
     bool saved=saveSettings();
     if(!scenesOff())saved=scene::saveCacheLimit(limit) && saved;
+    saved=buffers::saveRoomLimit(room.value_or(0)) && saved;
     if(!saved)MessageBoxW(w,L"設定を保存できませんでした。プラグインのフォルダーに書き込めるか確認してください。\n変更は今回の起動中のみ有効です",
                           L"DirectPreview",MB_OK|MB_ICONWARNING);
-    return true;
+    return 0;
 }
 INT_PTR CALLBACK settingsDialog(HWND w,UINT message,WPARAM wp,LPARAM){
     if(message==WM_INITDIALOG){
@@ -65,8 +70,9 @@ INT_PTR CALLBACK settingsDialog(HWND w,UINT message,WPARAM wp,LPARAM){
         eachSetting([&](auto& s){CheckDlgButton(w,s.id,s.chosen);});
         const auto limit=scene::cacheLimit();
         CheckDlgButton(w,IDC_NESTED,!limit || *limit);
-        SendDlgItemMessageW(w,IDC_LIMIT_MB,EM_SETLIMITTEXT,7,0);
+        for(const int id:{IDC_LIMIT_MB,IDC_ROOM_MB})SendDlgItemMessageW(w,id,EM_SETLIMITTEXT,7,0);
         if(limit && *limit)SetDlgItemInt(w,IDC_LIMIT_MB,UINT(*limit>>20),FALSE);
+        if(const auto room=buffers::roomLimit())SetDlgItemInt(w,IDC_ROOM_MB,UINT(room>>20),FALSE);
         enableChecks(w);
         showResult(w);
         SetDlgItemTextW(w,IDC_HINT,hooks?L"マウスを重ねると説明を表示"
@@ -88,14 +94,14 @@ INT_PTR CALLBACK settingsDialog(HWND w,UINT message,WPARAM wp,LPARAM){
         if(id!=IDC_DEFAULTS)CheckDlgButton(w,IDC_NESTED,id==IDC_ALL_ON); // the buttons are for all that stands below them
         else{
             CheckDlgButton(w,IDC_NESTED,TRUE);
-            SetDlgItemTextW(w,IDC_LIMIT_MB,L"");
+            for(const int limit:{IDC_LIMIT_MB,IDC_ROOM_MB})SetDlgItemTextW(w,limit,L"");
             guessAgain=true;
         }
         enableChecks(w);
     }
-    else if(id==IDOK && !applyChecks(w)){
+    else if(const int wrong=id==IDOK?applyChecks(w):0){
         MessageBoxW(w,L"VRAM の上限には 1 以上の整数を入力してください",L"DirectPreview",MB_OK|MB_ICONWARNING);
-        SetFocus(GetDlgItem(w,IDC_LIMIT_MB));
+        SetFocus(GetDlgItem(w,wrong));
     }
     else if(id==IDOK || id==IDCANCEL)EndDialog(w,id);
     return TRUE;

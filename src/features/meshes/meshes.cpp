@@ -92,5 +92,6 @@ bool install(avihook::Group& group,const nsb::Image& disk){
     return materialSize && add(group,disk);
 }
 Setting settings[]{{IDC_MODELS,L"Models",{{"models",&keepModels}},[]{return added && modelsRight;}}};
-const Feature feature{.add=install,.settings=settings,.turn=[](bool playing,bool){if(!playing)files.clear(false);},.closed=[]{files.clear(true);}};
+const Feature feature{.add=install,.settings=settings,.changed=[]{if(!keepModels)files.clear(true);},
+    .turn=[](bool playing,bool){if(!playing)files.clear(!keepModels);},.closed=[]{files.clear(true);}};
 }

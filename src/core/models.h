@@ -29,7 +29,7 @@ public:
     using Context=ID3D11DeviceContext*(*)();
     // The first vertices of the material as the host converted them are in sample.
     ModelList(const void* const* host,const BYTE* sample,UINT stride,const ModelVertex* from,size_t count,bool textured,Context context)
-        :size(stride),total(UINT(count/3*3)),context(context),data(std::make_unique_for_overwrite<BYTE[]>(count*stride)){
+        :total(UINT(count/3*3)),context(context),data(std::make_unique_for_overwrite<BYTE[]>(count*stride)){
         const auto fill=[&]<size_t bytes>(std::integral_constant<size_t,bytes>){ // copies of a known size need no calls
             const auto uv=sample+bytes-16,rest=sample+bytes-8; // a color, or what follows the uv, is the same for the whole material
             auto to=data.get();
@@ -42,7 +42,7 @@ public:
         };
         if(stride==40)fill(std::integral_constant<size_t,40>{});
         else fill(std::integral_constant<size_t,28>{});
-        first=data.get();last=end=first+count*stride;
+        first=data.get();last=end=first+size_t(total)*stride; // points after the last triangle would not be drawn
         memcpy(functions,host-1,sizeof functions);
         for(int i=0;i<2;i++){
             original[i]=reinterpret_cast<Draw>(const_cast<void*>(functions[2+i]));
@@ -57,7 +57,7 @@ private:
     const void* const* table;
     BYTE *first,*last,*end;
     // Only the parts above are known to the host.
-    UINT size,total;
+    UINT total;
     Context context;
     std::unique_ptr<BYTE[]> data;
     const void* functions[1+24]; // the type information comes before the functions
@@ -155,11 +155,12 @@ public:
         const BYTE *first,*last;
         memcpy(&first,model.get(),8);
         memcpy(&last,static_cast<const BYTE*>(model.get())+8,8);
-        if(first==last || (last-first)%stride)return {};
+        if(first>=last || (last-first)%stride)return {};
         size_t bytes=0;
         for(auto p=first;p!=last;p+=stride){
             const BYTE *a,*z;
             memcpy(&a,p,8);memcpy(&z,p+8,8);
+            if(z<a)return {};
             bytes+=(z-a)/sizeof(ModelVertex)*(40+40+28); // the list and both buffers at their largest
         }
         if(modelBytes+bytes>mostModelBytes)return {};

@@ -24,9 +24,10 @@ struct ScriptText {
     std::vector<std::string_view> pieces,names; // pieces: what comes before each number
     std::vector<double> numbers;
     const char* rest{}; // what follows the last number, up to the end of the source
+    const char* body{}; // what follows the settings
     void read(const char* s){
         pieces.clear();names.clear();fixed.clear();numbers.clear();
-        rest=s;
+        rest=body=s;
         for(auto at=s;!strncmp(at,"local ",6);){
             auto end=at+6;
             while(word(*end))end++;
@@ -56,7 +57,7 @@ struct ScriptText {
                 fixed.push_back(name);
             }
             else break;
-            at=end+1;
+            body=at=end+1;
         }
     }
     // The source with the numbers taken from a function instead. Empty if a name is used twice, where the order matters.
@@ -83,7 +84,8 @@ struct ScriptText {
     uint64_t hash() const {
         uint64_t h=pieces.size();
         for(auto p:pieces)mix(h,p);
-        mix(h,{rest,strnlen(rest,64)});
+        mix(h,{rest,size_t(body-rest)}); // the other settings, as many objects may differ only in the end of a long path
+        mix(h,{body,strnlen(body,64)});
         return h;
     }
     // Nearly all of it, for a source that is not known.
@@ -179,7 +181,7 @@ public:
             return original::loadString<module>(L,source);
         }
         // ponytail: drops everything when full, the least used first if a project ever needs this many scripts
-        if(state.kept.size()>=256 || state.bytes>(64u<<20)){
+        if(state.kept.size()>=1024 || state.bytes>(64u<<20)){
             for(auto& [_,k]:state.kept)unref<module>(L,registry,k.ref);
             state.kept.clear();
             state.bytes=0;

@@ -90,12 +90,15 @@ inline FigureBuffer*(*resultPicture)(void* name, uint64_t a, uint64_t b)=nullptr
 }
 inline constexpr Build::Call<0x2006b0,void(Held* at, const D3D11_TEXTURE2D_DESC* wanted, const void* data, double d)> makeTexture;
 inline constexpr Build::Call<0x1f5510,void(FigureBuffer* b, void* x, void* y, void* z)> makeView;
+inline constexpr Build::Call<0xd22b0,void(Store* store)> evict;
+inline constexpr Build::Call<0x2df918,int(void* mutex)> lock;
+inline constexpr Build::Call<0x2df920,int(void* mutex)> unlock;
 inline const uint8_t* clonedStill(){return Build::at<0x291ea>();}
 inline const uint8_t* clonedTarget(){return Build::at<0x137665>();}
 inline Kept*& kept(){return avihook::member<Kept*>(Build::at<0x5c2918>(),0);}
 inline bool hasAll([[maybe_unused]] const nsb::Image& file) {
     return gpu::hasAll(file)
-        && Build::ready(file,{0x1f50a0,0x200870,0x2006b0,0x1f5510,0x1f55f0,0x1f56c0,0x1ebc40,0x1f4fe0,0x237580,0x23ca10,0x23d680,0x5c2918,0x291ea,0x137665,0x29090,0x137490,0xd22b0})
+        && Build::ready(file,{0x1f50a0,0x200870,0x2006b0,0x1f5510,0x1f55f0,0x1f56c0,0x1ebc40,0x1f4fe0,0x237580,0x23ca10,0x23d680,0xd22b0,0x2df918,0x2df920,0x5c2918,0x291ea,0x137665,0x29090,0x137490})
         && Kept::Members::sound()
         && Store::Members::sound()
         && Held::Members::sound();

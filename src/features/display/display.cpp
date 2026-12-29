@@ -5,6 +5,7 @@
 #include <intrin.h>
 #include <mutex>
 #include <optional>
+namespace player { bool looksOften(); } // whether updateVideo() sets the timer
 namespace display {
 struct Layout {
     HWND window;
@@ -257,6 +258,35 @@ uintptr_t readFrame(void* out,Target* src) {
     if(gpu)++stats.sent;
     return ret;
 }
+void countShown(){
+    auto& stats=play->stats;
+    const auto now=Clock::now();
+    if(!stats.displayed++)stats.first=now;
+    BENCH(else{
+        const double gap=std::chrono::duration<double,std::milli>(now-stats.last).count();
+        stats.longest=std::max(stats.longest,gap);
+        stats.drift+=std::abs(gap-trial.frameMs);
+    })
+    stats.last=now;
+}
+void missed(){
+    ++play->stats.missed;
+    if(persistent(play->drawFailures))play->failure=3;
+}
+// Shows the picture that the GPU had not finished when it was due.
+void showLate(){
+    if(!play->screen.present())return missed();
+    play->drawFailures=0;
+    ++play->stats.presented;
+    if(watching)countShown();
+}
+// True while there is such a picture and the GPU still works on it.
+bool unfinished(){
+    std::lock_guard lock(gate);
+    const auto& screen=play->screen;
+    if(screen.waits && screen.finished.passed())showLate();
+    return screen.waits;
+}
 uintptr_t displayFrame(Panel* target,Shown* image) {
     auto site=_ReturnAddress();
     if(site!=shownByPlayer() && site!=shownByScene())return original::displayFrame(target,image);
@@ -277,7 +307,10 @@ uintptr_t displayFrame(Panel* target,Shown* image) {
             if(ready){
                 auto r=preview::fit(seen.layout.box,queue.width,queue.height);
                 auto area=preview::viewport(r,queue.width,queue.height,f->w,f->h);
+                if(screen.waits)showLate();
                 shown=screen.draw(queue,*f,seen.layout.window,r,area);
+                // Without our timer the host would look again only much later.
+                if(shown && (screen.finished.passed() || !player::looksOften()))shown=screen.present();
                 BENCH(if(shown && (area.w!=r.w || area.h!=r.h))++stats.centered;)
             }
             if(!ready && fallback.open(queue,image,*f)){
@@ -288,17 +321,14 @@ uintptr_t displayFrame(Panel* target,Shown* image) {
                 *f={};
                 // A minimized or fixed-zoom panel can't take small frames. Drop them and keep
                 // the GPU path for when the panel is valid again, unless drawing itself keeps failing.
-                if(ready BENCH(|| !trial.recover)){
-                    ++stats.missed;
-                    if(persistent(drawFailures))failure=3;
-                }
+                if(ready BENCH(|| !trial.recover))missed();
                 BENCH(else ++stats.dropped;)
             }
             else {
-                drawFailures=0;
-                ++stats.presented;
+                if(!screen.waits){drawFailures=0;++stats.presented;}
             }
         }
+        if(!ready || failure)queue.dropFree();
         // After a single missed frame keep the previous picture instead of uncovering the host's old one.
         if(!shown && screen.child && !(queued && ready && !failure))screen.hide();
     }
@@ -307,15 +337,7 @@ uintptr_t displayFrame(Panel* target,Shown* image) {
     BENCH(preview::timeline.add("show_end",number,shown);)
     if(watching && (!queued || shown || fallback.staging)){
         std::lock_guard lock(gate);
-        auto& stats=play->stats;
-        const auto now=Clock::now();
-        if(!stats.displayed++)stats.first=now;
-        BENCH(else{
-            const double gap=std::chrono::duration<double,std::milli>(now-stats.last).count();
-            stats.longest=std::max(stats.longest,gap);
-            stats.drift+=std::abs(gap-trial.frameMs);
-        })
-        stats.last=now;
+        if(!play->screen.waits || !shown)countShown();
     }
     return ret;
 }
@@ -351,6 +373,7 @@ HANDLE lookTimer{}; // makes the host look
 constexpr int lookPeriod=15; // ms. The host asks for 12, and gets 15.6 from its own timer.
 preview::StartGate startGate;
 std::atomic<bool> yieldWait{true};
+bool looksOften(){return added && yieldWait;}
 // Null before Windows 10 1803.
 HANDLE fineTimer(){return CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);}
 // A playback starts its timer. The host makes one and keeps it to the end; put ours in its place.
@@ -385,6 +408,7 @@ std::optional<double> untilNext(Player* player){
 }
 void updateVideo(Player* player){
     const auto playing=[&]{return yieldWait && player->playing();};
+    display::unfinished();
     BENCH(if(preview::timeline.on)preview::timeline.add("update_begin",int(player->queued()),playClock(player));)
     double start=0;
     bool held=false;
@@ -399,7 +423,7 @@ void updateVideo(Player* player){
     BENCH(if(preview::timeline.on)preview::timeline.add("update_end",int(player->queued()));)
     if(!playing())return;
     LARGE_INTEGER due;
-    due.QuadPart=-int64_t(preview::nextLook(untilNext(player),lookPeriod/1000.)*1e7);
+    due.QuadPart=-int64_t(preview::nextLook(untilNext(player),lookPeriod/1000.,display::unfinished())*1e7);
     SetWaitableTimer(lookTimer,&due,lookPeriod,nullptr,nullptr,FALSE);
 }
 // XAudio2 takes at most 64 buffers, and the host fills each with the sound of one picture: 1.07 seconds at 60 fps, but

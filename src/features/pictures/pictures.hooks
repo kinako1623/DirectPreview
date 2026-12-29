@@ -21,6 +21,9 @@ hook FigureBuffer* sourcePicture(void* name, uint64_t a, uint64_t b) = 0x23ca10
 hook FigureBuffer* resultPicture(void* name, uint64_t a, uint64_t b) = 0x23d680
 call void makeTexture(Held* at, const D3D11_TEXTURE2D_DESC* wanted, const void* data, double d) = 0x2006b0 // by way of createTexture()
 call void makeView(FigureBuffer* b, void* x, void* y, void* z) = 0x1f5510 // by way of resourceView()
+call void evict(Store* store) = 0xd22b0 // the oldest, down to its limit. Lock it first
+call int lock(void* mutex) = 0x2df918
+call int unlock(void* mutex) = 0x2df920
 data Kept* kept = 0x5c2918
 place clonedStill = 0x291ea
 place clonedTarget = 0x137665
@@ -28,7 +31,7 @@ check 0x29090, 0x137490, 0xd22b0
 struct Kept // in the service: the limit in MiB and the store
     int limit = 0x20 in 0x200870#1 0x2006b0#3
     Store store = 0x58 in 0x200870 0x2006b0
-struct Store // of released textures
+struct Store // of released textures, begins with its mutex
     uint64_t limit = 0xa0 in 0xd22b0
     uint64_t used = 0xa8 in 0xd22b0 0x200870
 struct Held
