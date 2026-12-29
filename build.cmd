@@ -16,8 +16,9 @@ cl /nologo /MP /c /MT /O2 /DNDEBUG %same% ..\third_party\minhook\src\*.c ..\thir
 set "hlsl=..\src\core\shaders"
 fxc /nologo /T vs_5_0 /E quad /O3 /Fh quad.h /Vn quadCode %hlsl%\present.hlsl || exit /b 1
 fxc /nologo /T ps_5_0 /E pixel /O3 /Fh pixel.h /Vn pixelCode %hlsl%\present.hlsl || exit /b 1
-fxc /nologo /T cs_5_0 /E paint /O3 /Fh paint.h /Vn paintCode %hlsl%\figures.hlsl || exit /b 1
-fxc /nologo /T cs_5_0 /E paintBands /O3 /Fh paintBands.h /Vn bandCode %hlsl%\figures.hlsl || exit /b 1
+fxc /nologo /T ps_5_0 /E samePixel /O3 /Fh samePixel.h /Vn samePixelCode %hlsl%\present.hlsl || exit /b 1
+for %%s in (fullEdge emptyEdge curveBand cornerBand figureAll) do fxc /nologo /T vs_5_0 /E %%s /O3 /Fh %%s.h /Vn %%sCode %hlsl%\figures.hlsl || exit /b 1
+for %%s in (fullArea emptyArea bandArea allArea) do fxc /nologo /T ps_5_0 /E %%s /O3 /Fh %%s.h /Vn %%sCode %hlsl%\figures.hlsl || exit /b 1
 for %%s in (fillEdge strokeEdge glyph) do fxc /nologo /T vs_5_0 /E %%s /O3 /Fh %%s.h /Vn %%sCode %hlsl%\text.hlsl || exit /b 1
 for %%s in (fillArea strokeArea glyphColor) do fxc /nologo /T ps_5_0 /E %%s /O3 /Fh %%s.h /Vn %%sCode %hlsl%\text.hlsl || exit /b 1
 rem A file may include what is in a layer below its own: core, host, features, app. The tests include every header of core

@@ -14,15 +14,20 @@ inline bool writesAll(const void* data,size_t size){
         if(memcmp(code+part,"SHEX",4) && memcmp(code+part,"SHDR",4))continue;
         const size_t words=number(from+4); // with the two in front of the first instruction
         if(from+words*4>size || number(from)>>16)return false; // 0: a pixel shader
+        const auto word=reinterpret_cast<const UINT UNALIGNED*>(code+from);
         bool all=false;
         for(size_t k=2;k<words;){
-            const size_t at=from+k*4;
-            const UINT op=number(at)&0x7ff,length=op==53?number(at+4):(number(at)>>24)&0x7f; // 53: custom data
-            if(op==13 || op==102 || op==103)return false; // discard, or an output with a meaning of its own
-            if(op==101){ // dcl_output
-                const UINT operand=number(at+4);
-                if(all || ((operand>>12)&0xff)!=2 || (operand&0xf0)!=0xf0 || number(at+8))return false;
-                all=true;
+            const UINT op=word[k]&0x7ff;
+            UINT length=(word[k]>>24)&0x7f;
+            if(op==13 || op==53 || op-101<3){
+                if(op==13 || op>101)return false; // discard, or an output with a meaning of its own
+                if(k+2>=words)return false;
+                if(op==53)length=word[k+1]; // custom data
+                else{ // dcl_output
+                    const UINT operand=word[k+1];
+                    if(all || ((operand>>12)&0xff)!=2 || (operand&0xf0)!=0xf0 || word[k+2])return false;
+                    all=true;
+                }
             }
             if(!length)return false;
             k+=length;

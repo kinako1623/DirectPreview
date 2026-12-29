@@ -3,6 +3,7 @@
 #include "text.h"
 #include "tags.h"
 #include "models.h"
+#include "rectangles.h"
 #include "visibility.h"
 #include "shaders.h"
 #include <d3dcompiler.h>
@@ -18,6 +19,7 @@ alignas(4096) static BYTE running[16<<20];
 #include "../src/features/pictures/pictures.hooks.h"
 #include "../src/features/pictures/scene.hooks.h"
 #include "../src/features/scripts/script_cache.h"
+#include <array>
 #include <filesystem>
 #include <dwrite.h>
 #include <random>
@@ -42,13 +44,7 @@ void testQueue(ID3D11Device* dev){
     assert(SUCCEEDED(q.dst->CreateTexture2D(&d,nullptr,&stage)));
     std::vector<UINT> input(320*240);
     int keys[4]{};
-    for(UINT pass=0;pass<12;++pass){
-        auto key=&keys[pass%4];
-        for(UINT j=0;j<input.size();j++)input[j]=0xff000000|(j+pass*100000);
-        q.encoder->UpdateSubresource(src.Get(),0,nullptr,input.data(),320*4,0);
-        q.forget(key);
-        assert(sent(q,q.claim(),key,src.Get()));
-        if(pass==1)continue;
+    const auto show=[&](void* key){
         auto f=q.find(key);
         assert(f && f->consumer->AcquireSync(1,500)==S_OK);
         q.screen->CopyResource(stage.Get(),f->read.Get());
@@ -58,12 +54,29 @@ void testQueue(ID3D11Device* dev){
         for(UINT y=0;y<240;y++)assert(!memcmp(input.data()+320*y,static_cast<BYTE*>(m.pData)+m.RowPitch*y,320*4));
         q.screen->Unmap(stage.Get(),0);
         assert(!q.find(key));
+    };
+    for(UINT pass=0;pass<12;++pass){
+        auto key=&keys[pass%4];
+        for(UINT j=0;j<input.size();j++)input[j]=0xff000000|(j+pass*100000);
+        q.encoder->UpdateSubresource(src.Get(),0,nullptr,input.data(),320*4,0);
+        q.forget(key);
+        assert(sent(q,q.claim(),key,src.Get()));
+        if(pass==1)continue;
+        show(key);
     }
+    // Frames that are discarded unseen leave their textures to the next ones.
+    for(int pass=0;pass<6;pass++){
+        for(auto& p:input)p+=1;
+        q.encoder->UpdateSubresource(src.Get(),0,nullptr,input.data(),320*4,0);
+        for(auto key:{keys,keys+1,keys+2}){q.forget(key);assert(sent(q,q.claim(),key,src.Get()));}
+    }
+    assert(std::count_if(q.slots.begin(),q.slots.end(),[](auto& f){return f.view!=nullptr;})==4); // and the one taken ahead
+    for(auto key:{keys,keys+1,keys+2})show(key);
     puts("PASS: separate D3D11 devices, shared RGBA, skipped frame, reuse and fit");
-    assert(q.fence && q.pushed==12 && !q.before(12).fence && Mark{}.passed());
+    assert(q.fence && q.pushed==30 && !q.before(30).fence && Mark{}.passed());
     for(UINT64 behind:{1,0}){
         const auto mark=q.before(behind);
-        assert(mark.fence && mark.value==12-behind);
+        assert(mark.fence && mark.value==30-behind);
         mark.wait();
         assert(mark.passed());
     }
@@ -85,7 +98,7 @@ void testQueue(ID3D11Device* dev){
     assert(large.init(dev,3840,2160,{0,0,640,480}));
     assert(large.storedW==640 && large.storedH==360);
     assert(sent(large,large.claim(),keys,src.Get()));
-    BENCH(assert(large.peakBytes==(3840*2160+640*360)*4);)
+    BENCH(assert(large.peakBytes==3840*2160*4*2);) // the one taken ahead was let go before there was a small one
     D3D11_MAPPED_SUBRESOURCE earlyMap{};
     assert(large.mapOriginal(*early,earlyMap));
     for(UINT y=0;y<2160;y++)assert(!memcmp(input.data(),static_cast<BYTE*>(earlyMap.pData)+earlyMap.RowPitch*y,3840*4));
@@ -157,13 +170,47 @@ void testOddFootprint(ID3D11Device* dev){
     constexpr UINT w=1920,h=1080;
     std::vector<UINT> pixels(w*h);
     for(UINT y=0;y<h;y++)for(UINT x=0;x<w;x++)pixels[y*w+x]=x%3==0?0xffffffff:0xff000000;
-    D3D11_TEXTURE2D_DESC d{w,h,1,1,DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_SHADER_RESOURCE};
+    D3D11_TEXTURE2D_DESC d{w,h,1,1,DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_RENDER_TARGET};
     D3D11_SUBRESOURCE_DATA data{pixels.data(),4*w,0};
     ComPtr<ID3D11Texture2D> src,stage;
     assert(SUCCEEDED(dev->CreateTexture2D(&d,&data,&src)));
     assert(q.init(dev,w,h,{0,0,737,403}) && q.storedW==716 && q.storedH==403);
+    // It is made smaller on the host's context. The host has just drawn the picture, and nothing it has set may change
+    // how it is made smaller, or be lost.
+    const auto dc=q.encoder.Get();
+    ComPtr<ID3D11RenderTargetView> target;ComPtr<ID3D11ShaderResourceView> other;ComPtr<ID3D11Texture2D> texture;
+    ComPtr<ID3D11VertexShader> vs;ComPtr<ID3D11PixelShader> ps;ComPtr<ID3D11SamplerState> sampler;ComPtr<ID3D11Buffer> buffer;
+    ComPtr<ID3D11BlendState> none;ComPtr<ID3D11RasterizerState> raster;
+    D3D11_TEXTURE2D_DESC little{4,4,1,1,DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_SHADER_RESOURCE};
+    D3D11_SAMPLER_DESC s{D3D11_FILTER_MIN_MAG_MIP_POINT,D3D11_TEXTURE_ADDRESS_WRAP,D3D11_TEXTURE_ADDRESS_WRAP,D3D11_TEXTURE_ADDRESS_WRAP};
+    s.ComparisonFunc=D3D11_COMPARISON_NEVER;
+    const D3D11_BUFFER_DESC c{16,D3D11_USAGE_DEFAULT,D3D11_BIND_CONSTANT_BUFFER};
+    D3D11_BLEND_DESC writesNothing{};
+    writesNothing.RenderTarget[0]={FALSE,D3D11_BLEND_ONE,D3D11_BLEND_ZERO,D3D11_BLEND_OP_ADD,D3D11_BLEND_ONE,D3D11_BLEND_ZERO,D3D11_BLEND_OP_ADD,0};
+    D3D11_RASTERIZER_DESC cut{D3D11_FILL_WIREFRAME,D3D11_CULL_FRONT};
+    cut.ScissorEnable=TRUE;
+    assert(SUCCEEDED(dev->CreateRenderTargetView(src.Get(),nullptr,&target)) && SUCCEEDED(dev->CreateTexture2D(&little,nullptr,&texture)) &&
+        SUCCEEDED(dev->CreateShaderResourceView(texture.Get(),nullptr,&other)) && SUCCEEDED(dev->CreateVertexShader(quadCode,sizeof quadCode,nullptr,&vs)) &&
+        SUCCEEDED(dev->CreatePixelShader(pixelCode,sizeof pixelCode,nullptr,&ps)) && SUCCEEDED(dev->CreateSamplerState(&s,&sampler)) &&
+        SUCCEEDED(dev->CreateBuffer(&c,nullptr,&buffer)) && SUCCEEDED(dev->CreateBlendState(&writesNothing,&none)) && SUCCEEDED(dev->CreateRasterizerState(&cut,&raster)));
+    const D3D11_VIEWPORT view{1,2,3,4,0,1};
+    const D3D11_RECT tiny{0,0,1,1};
+    dc->OMSetRenderTargets(1,target.GetAddressOf(),nullptr);dc->OMSetBlendState(none.Get(),nullptr,1);
+    dc->RSSetState(raster.Get());dc->RSSetViewports(1,&view);dc->RSSetScissorRects(1,&tiny);
+    dc->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);dc->VSSetShader(vs.Get(),nullptr,0);dc->PSSetShader(ps.Get(),nullptr,0);
+    dc->PSSetSamplers(0,1,sampler.GetAddressOf());dc->PSSetConstantBuffers(0,1,buffer.GetAddressOf());dc->PSSetShaderResources(0,1,other.GetAddressOf());
     int key{};
     assert(sent(q,q.claim(),&key,src.Get()));
+    {
+        ComPtr<ID3D11RenderTargetView> a;ComPtr<ID3D11BlendState> b;ComPtr<ID3D11RasterizerState> e;ComPtr<ID3D11VertexShader> g;ComPtr<ID3D11PixelShader> h1;
+        ComPtr<ID3D11SamplerState> i;ComPtr<ID3D11Buffer> j;ComPtr<ID3D11ShaderResourceView> k;
+        UINT mask,count=1;D3D11_VIEWPORT now;D3D11_PRIMITIVE_TOPOLOGY topology;
+        dc->OMGetRenderTargets(1,&a,nullptr);dc->OMGetBlendState(&b,nullptr,&mask);dc->RSGetState(&e);dc->RSGetViewports(&count,&now);dc->IAGetPrimitiveTopology(&topology);
+        dc->VSGetShader(&g,nullptr,nullptr);dc->PSGetShader(&h1,nullptr,nullptr);dc->PSGetSamplers(0,1,&i);dc->PSGetConstantBuffers(0,1,&j);dc->PSGetShaderResources(0,1,&k);
+        assert(a==target && b==none && mask==1 && e==raster && count==1 && !memcmp(&now,&view,sizeof view) && topology==D3D11_PRIMITIVE_TOPOLOGY_LINELIST &&
+            g==vs && h1==ps && i==sampler && j==buffer && k==other);
+    }
+    dc->ClearState();
     auto f=q.find(&key);
     assert(f && f->consumer->AcquireSync(1,500)==S_OK);
     d.Width=716;d.Height=403;d.Usage=D3D11_USAGE_STAGING;d.BindFlags=0;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
@@ -180,7 +227,7 @@ void testOddFootprint(ID3D11Device* dev){
         assert(std::abs(row[x*4]-sum/step*255)<=1.0);
     }
     q.screen->Unmap(stage.Get(),0);
-    puts("PASS: non-integer footprint matches the exact area average");
+    puts("PASS: non-integer footprint matches the exact area average, whatever the host has set, and leaves that as it was");
 }
 // A picture of the same size has to come through as it is, up to the width of 4K, and a much smaller one as the mean of
 // its area.
@@ -189,7 +236,7 @@ void testBlit(ID3D11Device* dev){
     dev->GetImmediateContext(&dc);
     Blit blit;
     assert(blit.init(dev));
-    const auto draw=[&](UINT w,UINT h,const std::vector<UINT>& pixels,UINT outW,UINT outH){
+    const auto draw=[&](UINT w,UINT h,const std::vector<UINT>& pixels,UINT outW,UINT outH,Rect area={}){
         ComPtr<ID3D11Texture2D> from,to,stage;
         ComPtr<ID3D11ShaderResourceView> view;
         ComPtr<ID3D11RenderTargetView> target;
@@ -200,7 +247,7 @@ void testBlit(ID3D11Device* dev){
         assert(SUCCEEDED(dev->CreateTexture2D(&d,nullptr,&to)) && SUCCEEDED(dev->CreateRenderTargetView(to.Get(),nullptr,&target)));
         d.Usage=D3D11_USAGE_STAGING;d.BindFlags=0;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
         assert(SUCCEEDED(dev->CreateTexture2D(&d,nullptr,&stage)));
-        blit.draw(dc.Get(),target.Get(),view.Get(),{0,0,int(outW),int(outH)});
+        blit.draw(dc.Get(),target.Get(),view.Get(),w,h,area.w?area:Rect{0,0,int(outW),int(outH)});
         dc->CopyResource(stage.Get(),to.Get());
         D3D11_MAPPED_SUBRESOURCE m{};
         assert(SUCCEEDED(dc->Map(stage.Get(),0,D3D11_MAP_READ,0,&m)));
@@ -225,6 +272,19 @@ void testBlit(ID3D11Device* dev){
             double sum=0;
             for(UINT t=UINT(x*step);t<1920 && t<(x+1)*step;t++)if(t/7%2)sum+=std::min((x+1)*step,t+1.)-std::max(x*step,double(t));
             assert(std::abs(int(out[size_t(h/2)*w+x]&255)-sum/step*255)<=1.5);
+        }
+    }
+    // Smaller by more than 32, along one axis only, larger, and in a part of the target. A slope has the value of its middle.
+    std::vector<UINT> slope(1920*1080);
+    for(UINT y=0;y<1080;y++)for(UINT x=0;x<1920;x++)slope[size_t(y)*1920+x]=0xff000000|(x*255+960)/1919|((y*255+540)/1079)<<8;
+    const struct { UINT w,h; Rect area; } cases[]{{40,23,{}},{1920,403,{}},{700,1080,{}},{3840,2160,{}},{900,700,{31,57,800,450}},{2200,1300,{17,9,2000,1125}}};
+    for(auto& c:cases){
+        const auto out=draw(1920,1080,slope,c.w,c.h,c.area);
+        const Rect a=c.area.w?c.area:Rect{0,0,int(c.w),int(c.h)};
+        for(int y=0;y<a.h;y++)for(int x=0;x<a.w;x++){
+            const UINT got=out[size_t(y+a.y)*c.w+x+a.x];
+            const auto want=[](int at,int out,double in){return std::clamp((at+.5)*in/out-.5,0.,in-1)*255/(in-1);};
+            assert(std::abs(int(got&255)-want(x,a.w,1920))<=1.6 && std::abs(int(got>>8&255)-want(y,a.h,1080))<=1.6);
         }
     }
     puts("PASS: pictures drawn at their own size stay as they are, and small ones hold the mean of their area");
@@ -357,191 +417,241 @@ void testShaders(){
     assert(!writesAll(nullptr,0));
     puts("PASS: shaders that leave pixels or channels alone are told apart");
 }
-ID3D11Texture2D* nowhere(){return nullptr;} // the painter keeps the picture in its own texture
+// How much of each pixel a figure or a line along it covers, worked out in doubles from very short edges.
+std::vector<double> coverage(const std::vector<Curve>& curves,double half,UINT w,UINT h){
+    struct P { double x,y; };
+    std::vector<P> p;
+    for(auto& c:curves){
+        const int n=c.isLine()?1:400;
+        for(int i=0;i<n;i++){
+            const double t=double(i)/n,u=1-t,k[4]{u*u*u,3*u*u*t,3*u*t*t,t*t*t};
+            P q{};
+            for(int j=0;j<4;j++){q.x+=k[j]*c.points[j].x;q.y+=k[j]*c.points[j].y;}
+            if(p.empty() || std::hypot(q.x-p.back().x,q.y-p.back().y)>1e-9)p.push_back(q);
+        }
+    }
+    std::vector<double> out(size_t(w)*h);
+    const auto edge=[&](P a,P b){ // adds what is to the right of it
+        const double way=b.y>a.y?1:-1;
+        if(way<0)std::swap(a,b);
+        for(int y=std::max(0,int(std::floor(a.y)));y<int(h) && y<b.y;y++){
+            const double y0=std::max(a.y,double(y)),y1=std::min(b.y,y+1.);
+            if(y1<=y0)continue;
+            const double k=(b.x-a.x)/(b.y-a.y),x0=a.x+(y0-a.y)*k,x1=a.x+(y1-a.y)*k,l=std::min(x0,x1),r=std::max(x0,x1);
+            for(int x=std::max(0,int(std::floor(l)));x<int(w);x++){
+                const double lo=std::clamp(l,double(x),x+1.),hi=std::clamp(r,double(x),x+1.);
+                const double c=r-l<1e-12?x+1-lo:(std::max(0.,std::min(r,double(x))-l)+(hi-lo)*(x+1-(lo+hi)/2))/(r-l);
+                out[size_t(y)*w+x]+=way*(y1-y0)*c;
+            }
+        }
+    };
+    const size_t n=p.size();
+    const auto ring=[&](const std::vector<P>& q){for(size_t i=0;i<n;i++)edge(q[i],q[(i+1)%n]);};
+    if(half>0){
+        std::vector<P> one(n),two(n);
+        const auto way=[&](size_t i){const auto a=p[i%n],b=p[(i+1)%n];const double l=std::hypot(b.x-a.x,b.y-a.y);return P{(b.x-a.x)/l,(b.y-a.y)/l};};
+        for(size_t i=0;i<n;i++){
+            const auto a=way(i+n-1),b=way(i);
+            const double k=1+a.x*b.x+a.y*b.y,x=-(a.y+b.y)*half/k,y=(a.x+b.x)*half/k;
+            one[i]={p[i].x+x,p[i].y+y};two[n-1-i]={p[i].x-x,p[i].y-y};
+        }
+        ring(one);ring(two);
+    }
+    else ring(p);
+    for(auto& v:out)v=std::min(std::abs(v),1.);
+    return out;
+}
 void testFigures(ID3D11Device* dev){
     FigurePainter painter;
     ComPtr<ID3D11DeviceContext> dc;
     dev->GetImmediateContext(&dc);
-    float color[4]{1,0,0,1};
-    Outline polygon(9,9,color);
-    polygon.BeginFigure({0,0},D2D1_FIGURE_BEGIN_FILLED);
-    D2D1_POINT_2F triangle[]={{8,0},{0,8}};
-    polygon.AddLines(triangle,2);
-    polygon.EndFigure(D2D1_FIGURE_END_CLOSED);
-    assert(SUCCEEDED(polygon.Close()));
+    D3D11_TEXTURE2D_DESC d{2600,2600,1,1,DXGI_FORMAT_R16G16B16A16_FLOAT,{1,0},D3D11_USAGE_STAGING,0,D3D11_CPU_ACCESS_READ};
     ComPtr<ID3D11Texture2D> stage;
-    D3D11_TEXTURE2D_DESC d{9,9,1,1,DXGI_FORMAT_R16G16B16A16_FLOAT,{1,0},D3D11_USAGE_STAGING,0,D3D11_CPU_ACCESS_READ};
     assert(SUCCEEDED(dev->CreateTexture2D(&d,nullptr,&stage)));
-    for(int i=0;i<4;i++){
-        polygon.data.color[0]=float(1-(i&1));
-        ComPtr<ID3D11Texture2D> external;
-        if(i>=2){
-            auto output=d;
-            output.Usage=D3D11_USAGE_DEFAULT;
-            output.CPUAccessFlags=0;
-            output.BindFlags=D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_RENDER_TARGET;
-            if(i==2)output.BindFlags|=D3D11_BIND_UNORDERED_ACCESS;
-            assert(SUCCEEDED(dev->CreateTexture2D(&output,nullptr,&external)));
-            assert(painter.paint(dc.Get(),polygon.data,[&]{return external.Get();}));
-        }else assert(painter.paint(dc.Get(),polygon.data,nowhere));
-        D3D11_BOX box{0,0,0,9,9,1};
-        dc->CopySubresourceRegion(stage.Get(),0,0,0,0,external?external.Get():painter.target.Get(),0,&box);
+    d.Usage=D3D11_USAGE_DEFAULT;d.CPUAccessFlags=0;d.BindFlags=D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE;
+    // What a texture still holds that was used before. Blending keeps what is not a number, even times 0.
+    const float color[4]{.25f,1,.5f,.5f},dirt[2][4]{{.7f,.1f,.2f,.9f},{NAN,INFINITY,-INFINITY,NAN}};
+    int turn=0;
+    int allocated=0;
+    // The largest difference to the exact coverage, or -1 if the figure is left to the host.
+    const auto off=[&](const std::vector<Curve>& curves,float half,UINT w,UINT h){
+        ComPtr<ID3D11Texture2D> image;
+        allocated=0;
+        const bool taken=painter.paint(dc.Get(),curves.data(),curves.size(),half,w,h,color,[&]{
+            auto size=d;
+            size.Width=w;size.Height=h;
+            ComPtr<ID3D11RenderTargetView> view;
+            assert(!allocated++ && SUCCEEDED(dev->CreateTexture2D(&size,nullptr,&image)) && SUCCEEDED(dev->CreateRenderTargetView(image.Get(),nullptr,&view)));
+            dc->ClearRenderTargetView(view.Get(),dirt[turn++&1]);
+            return image.Get();
+        });
+        assert(taken==(allocated==1));
+        if(!taken)return -1.;
+        const auto want=coverage(curves,half,w,h);
+        const D3D11_BOX box{0,0,0,w,h,1};
+        dc->CopySubresourceRegion(stage.Get(),0,0,0,0,image.Get(),0,&box);
         D3D11_MAPPED_SUBRESOURCE m{};
         assert(SUCCEEDED(dc->Map(stage.Get(),0,D3D11_MAP_READ,0,&m)));
-        for(UINT y=0;y<9;y++)for(UINT x=0;x<9;x++){
-            auto p=reinterpret_cast<const WORD*>(static_cast<BYTE*>(m.pData)+y*m.RowPitch)+4*x;
-            WORD alpha=x+y<7?0x3c00:x+y==7?0x3800:0;
-            assert(p[3]==alpha && p[0]==((i&1)?0:alpha) && !p[1] && !p[2]);
+        double most=0;
+        for(UINT y=0;y<h;y++)for(UINT x=0;x<w;x++){
+            DirectX::PackedVector::XMHALF4 pixel;
+            memcpy(&pixel,static_cast<BYTE*>(m.pData)+y*m.RowPitch+x*8,8);
+            DirectX::XMFLOAT4A got;
+            DirectX::XMStoreFloat4A(&got,DirectX::PackedVector::XMLoadHalf4(&pixel));
+            const double c=want[size_t(y)*w+x];
+            const double apart=std::max({std::abs(got.x-c*.125)*8,std::abs(got.y-c*.5)*2,std::abs(got.z-c*.25)*4,std::abs(got.w-c*.5)*2});
+            most=std::isfinite(got.x+got.y+got.z+got.w)?std::max(most,apart):INFINITY;
         }
         dc->Unmap(stage.Get(),0);
+        return most;
+    };
+    const auto polygon=[](const std::vector<D2D1_POINT_2F>& p){
+        GlyphOutline o;
+        o.polygon(p.data(),UINT(p.size()));
+        return std::vector<Curve>(o.sink.curves.data(),o.sink.curves.data()+o.sink.curves.size());
+    };
+    const auto oval=[](float x,float y,float rx,float ry,bool clockwise=true){
+        GlyphOutline o;
+        o.sink.BeginFigure({x+rx,y},D2D1_FIGURE_BEGIN_FILLED);
+        for(const float to:{x-rx,x+rx}){
+            const D2D1_ARC_SEGMENT arc{{to,y},{rx,ry},0,D2D1_SWEEP_DIRECTION(clockwise),D2D1_ARC_SIZE_LARGE};
+            o.sink.AddArc(&arc);
+        }
+        o.sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        return std::vector<Curve>(o.sink.curves.data(),o.sink.curves.data()+o.sink.curves.size());
+    };
+    double most=0;
+    for(const UINT size:{16u,40u,80u,200u,480u,1024u})for(const float line:{0.f,1.f,10.f,size/2.f-1})for(const bool clockwise:{true,false}){
+        if(line==10 && size<40)continue;
+        const float r=(size-line)/2,c=size/2.f;
+        const double got=off(oval(c,c,r,r,clockwise),line/2,size,size);
+        if(got<0 || got>=.08)printf("  circle of %u with a line of %.0f, clockwise %d: off by %.3f\n",size,line,clockwise,got);
+        assert(got>=0);
+        most=std::max(most,got);
     }
-    // An edge that is almost upright: it moves by a few units in the last place from row to row.
-    Outline steep(9,9,color);
-    steep.BeginFigure({2.3f,0},D2D1_FIGURE_BEGIN_FILLED);
-    D2D1_POINT_2F side[]={{2.3000026f,9},{9,9},{9,0}};
-    steep.AddLines(side,3);
-    steep.EndFigure(D2D1_FIGURE_END_CLOSED);
-    assert(SUCCEEDED(steep.Close()) && painter.paint(dc.Get(),steep.data,nowhere));
+    assert(most<.08);
+    assert(off(oval(100,60,97,55),4,200,120)<.08 && off(oval(60,60,90,20),0,120,120)<.08);
+    for(const float line:{0.f,30.f}){ // more than the host's largest preview
+        const double got=off(oval(1300,1300,1300-line/2,1300-line/2),line/2,2600,2600);
+        if(!(got>=0 && got<.08))printf("  circle of 2600 with a line of %.0f: off by %.3f\n",line,got);
+        assert(got>=0 && got<.08);
+    }
+    // Where a line is wider than the bend at the tip of an oval its inner side goes back. That is for the host.
+    std::mt19937 any(11);
+    int painted=0,left=0;
+    double worst=0;
+    for(int i=0;i<600;i++){
+        const auto pick=[&](float a,float b){return std::uniform_real_distribution<float>(a,b)(any);};
+        const D2D1_SIZE_U given[]{{100,200},{197,330},{237,183},{79,55},{200,100}};
+        const float wide[]{40,76.15f,78,23,40};
+        const UINT w=i<5?given[i].width:UINT(pick(10,300)),h=i<5?given[i].height:UINT(pick(10,300));
+        const float line=i<5?wide[i]:pick(.5f,std::min(w,h)*.48f);
+        const double got=off(oval(w/2.f,h/2.f,(w-line)/2,(h-line)/2),line/2,w,h);
+        if(got>=.12)printf("  oval of %ux%u with a line of %.2f: off by %.3f\n",w,h,line,got);
+        got<0?left++:painted++;
+        worst=std::max(worst,got);
+    }
+    printf("  %d ovals with lines, off by %.3f at most, %d left to the host\n",painted,worst,left);
+    assert(worst<.12 && painted>200);
+    printf("PASS: circles are painted, whole and as a line, off by %.3f at most\n",most);
+    // A square that fills the texture and one between the pixels, frames, corners in every direction, and holes in the line.
+    const D2D1_POINT_2F all[]{{0,0},{300,0},{300,200},{0,200}};
+    assert(off(polygon({all,all+4}),0,300,200)==0 && FigurePainter::smooth(oval(9,9,5,5).data(),6,4.98f) && !FigurePainter::smooth(oval(9,9,5,5).data(),6,5.1f));
+    // The arcs of a circle bend a little more than it does. A line that all but closes it would lie on itself there.
+    assert(FigurePainter::smooth(oval(512,512,256.5f,256.5f).data(),6,255.5f) && !FigurePainter::smooth(oval(2001,2001,1000.5f,1000.5f).data(),6,1000));
+    assert(off(polygon({{3.25f,4.5f},{96.75f,4.5f},{96.75f,60.125f},{3.25f,60.125f}}),0,100,64)<.002);
+    assert(off(polygon({{5,5},{95,5},{95,59},{5,59}}),4,100,64)<.002);
+    assert(off(polygon({{5,5},{5,59},{95,59},{95,5}}),4,100,64)<.002);
+    assert(off(polygon({{2.3f,0},{2.3000026f,90},{90,90},{90,0}}),0,100,90)<.002); // almost upright
+    // Too sharp, wider than the figure, and nothing at all are left to the host before anything is allocated.
+    assert(off(polygon({{0,0},{80,0},{40,2}}),1,90,20)==-1 && off(polygon({{2,2},{3,2},{3,7},{2,7}}),2,20,20)==-1 && off({},0,9,9)==-1);
+    // Figures around a middle with corners, inlets and curves, some partly outside of the texture.
+    std::mt19937 random(7);
+    const auto pick=[&](float a,float b){return std::uniform_real_distribution<float>(a,b)(random);};
+    int filled=0,lines=0,refused=0;
+    most=0;
+    for(int i=0;i<400;i++){
+        const UINT w=UINT(pick(8,i%10?200.f:1024.f)),h=UINT(pick(8,i%10?200.f:1024.f)),n=UINT(pick(3,i%3?9.f:40.f));
+        const float x=w*pick(.3f,.7f),y=h*pick(.3f,.7f),reach=float(std::min(w,h))*pick(.2f,.8f),dent=i%4?pick(.3f,1):1;
+        std::vector<D2D1_POINT_2F> p;
+        const float begin=pick(0,6.28f);
+        for(UINT k=0;k<n;k++){
+            const float a=begin+(i&1?1:-1)*6.2831853f*(k+pick(0,.5f))/n,l=reach*(k&1?dent:1);
+            p.push_back({x+l*std::cos(a),y+l*std::sin(a)});
+        }
+        auto curves=polygon(p);
+        if(i%5==0)for(auto& c:curves){ // round sides
+            const float dx=(c.points[3].x-c.points[0].x)*.1f,dy=(c.points[3].y-c.points[0].y)*.1f;
+            for(int k:{1,2}){c.points[k].x+=dy;c.points[k].y-=dx;}
+        }
+        const float half=i%2?0:pick(.3f,4);
+        const double got=off(curves,half,w,h);
+        if(got<0){assert(half>0);refused++;continue;}
+        if(got>=.12)printf("  %d: %ux%u, %u corners, line %.2f: off by %.3f\n",i,w,h,n,half*2,got);
+        most=std::max(most,got);
+        (half>0?lines:filled)++;
+    }
+    printf("  %d figures and %d lines, off by %.3f at most, %d lines left to the host\n",filled,lines,most,refused);
+    assert(most<.125 && filled==200 && lines>100); // two edges in a pixel can each be off by a 16th
+    // The left curve goes up again in its lower half, so that there are four sides. Cut in two each half needs fewer edges.
+    std::vector<Curve> inlet{{{{10,100},{40,-20},{160,-20},{190,100}}},Curve::line({190,100},{160,180}),Curve::line({160,180},{100,120}),Curve::line({100,120},{40,180}),Curve::line({40,180},{10,100})};
+    assert(off(inlet,0,200,200)<.12);
+    // Edges that are nearly level, across the rows and from side to side.
+    for(int i=0;i<200;i++){
+        const auto from=[&](float a,float b){return std::uniform_real_distribution<float>(a,b)(any);};
+        const UINT w=i%2?1024:2600,h=32;
+        const float x0=from(1,w*.2f),x1=from(w*.8f,w-1.f),y=from(4,12),z=from(18,28);
+        const double got=off(polygon({{x0,y+from(-3,3)},{x1,y},{x1-2,z},{x0+3,z+from(-3,3)}}),0,w,h);
+        if(!(got>=0 && got<.0015))printf("  %d: a flat figure is off by %.5f\n",i,got);
+        assert(got>=0 && got<.0015);
+    }
+    // Without a texture, or with one that cannot be drawn to, the host has to do it.
+    assert(!painter.paint(dc.Get(),oval(20,20,19,19).data(),6,0,40,40,color,[&]{return static_cast<ID3D11Texture2D*>(nullptr);}));
     {
-        D3D11_BOX box{0,0,0,9,9,1};
-        dc->CopySubresourceRegion(stage.Get(),0,0,0,0,painter.target.Get(),0,&box);
-        D3D11_MAPPED_SUBRESOURCE m{};
-        assert(SUCCEEDED(dc->Map(stage.Get(),0,D3D11_MAP_READ,0,&m)));
-        for(UINT y=0;y<9;y++)for(UINT x=0;x<9;x++){
-            const auto alpha=DirectX::PackedVector::XMConvertHalfToFloat((reinterpret_cast<const WORD*>(static_cast<BYTE*>(m.pData)+y*m.RowPitch)+4*x)[3]);
-            assert(std::abs(alpha-(x<2?0:x==2?0.7f:1))<0.01f);
-        }
-        dc->Unmap(stage.Get(),0);
+        ComPtr<ID3D11Texture2D> other;
+        auto size=d;
+        size.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+        assert(SUCCEEDED(dev->CreateTexture2D(&size,nullptr,&other)));
+        assert(!painter.paint(dc.Get(),oval(20,20,19,19).data(),6,0,40,40,color,[&]{return other.Get();}));
     }
-    // Split the vertical side into many edges. The 9th row uses another band.
-    for(UINT count:{24u,25u,127u,128u,129u,255u,256u}){
-        Outline split(9,9,color);
-        split.BeginFigure({0,0},D2D1_FIGURE_BEGIN_FILLED);
-        D2D1_POINT_2F corner{9,0};
-        split.AddLines(&corner,1);
-        for(UINT j=1;j<count;++j){
-            D2D1_POINT_2F p{9,9.f*j/(count-1)};
-            split.AddLines(&p,1);
-        }
-        corner={0,9};
-        split.AddLines(&corner,1);
-        split.EndFigure(D2D1_FIGURE_END_CLOSED);
-        assert(SUCCEEDED(split.Close()) && split.data.count==count);
-        assert(painter.paint(dc.Get(),split.data,nowhere));
-        D3D11_BOX box{0,0,0,9,9,1};
-        dc->CopySubresourceRegion(stage.Get(),0,0,0,0,painter.target.Get(),0,&box);
-        D3D11_MAPPED_SUBRESOURCE m{};
-        assert(SUCCEEDED(dc->Map(stage.Get(),0,D3D11_MAP_READ,0,&m)));
-        for(UINT y=0;y<9;y++)for(UINT x=0;x<9;x++){
-            auto p=reinterpret_cast<const WORD*>(static_cast<BYTE*>(m.pData)+y*m.RowPitch)+4*x;
-            assert(p[0]==0x3c00 && p[3]==0x3c00);
-        }
-        dc->Unmap(stage.Get(),0);
+    // More than the ring buffer holds.
+    const auto many=oval(20,20,19,19);
+    for(int i=0;i<2500;i++){
+        static ComPtr<ID3D11Texture2D> image;
+        auto size=d;
+        size.Width=size.Height=40;
+        if(!image)assert(SUCCEEDED(dev->CreateTexture2D(&size,nullptr,&image)));
+        assert(painter.paint(dc.Get(),many.data(),many.size(),0,40,40,color,[&]{return image.Get();}));
     }
-    assert(painter.capacity==128);
-    FigurePainter host;
-    assert(host.init(dev,9));
-    UINT first=16,count=16;
-    dc->CSSetShader(host.shader.Get(),nullptr,0);
-    host.immediate->CSSetConstantBuffers1(0,1,host.params.GetAddressOf(),&first,&count);
-    dc->CSSetUnorderedAccessViews(0,1,host.view.GetAddressOf(),nullptr);
-    polygon.data.width=257;
-    assert(painter.paint(dc.Get(),polygon.data,nowhere) && painter.capacity==512);
-    ComPtr<ID3D11Buffer> buffer;
-    ComPtr<ID3D11ComputeShader> shader;
-    ComPtr<ID3D11UnorderedAccessView> view;
-    UINT offset=0,length=0;
-    host.immediate->CSGetConstantBuffers1(0,1,&buffer,&offset,&length);
-    dc->CSGetShader(&shader,nullptr,nullptr);
-    dc->CSGetUnorderedAccessViews(0,1,&view);
-    assert(shader==host.shader && buffer==host.params && view==host.view && offset==first && length==count);
+    assert(off(many,2,40,40)<.08);
+    // The host's state survives.
     dc->ClearState();
-    polygon.BeginFigure({1,1},D2D1_FIGURE_BEGIN_FILLED);
-    assert(FAILED(polygon.Close()));
-    polygon.data.width=1025;
-    assert(!painter.paint(dc.Get(),polygon.data,nowhere));
-    Outline dense(1024,1024,color);
-    dense.BeginFigure({0,0},D2D1_FIGURE_BEGIN_FILLED);
-    for(UINT i=1;i<256;i++){
-        D2D1_POINT_2F p{float(i)*4,(i&1)?1024.f:0.f};
-        dense.AddLines(&p,1);
-    }
-    dense.EndFigure(D2D1_FIGURE_END_CLOSED);
-    bool allocated=false;
-    assert(SUCCEEDED(dense.Close()) && !painter.paint(dc.Get(),dense.data,[&]()->ID3D11Texture2D*{allocated=true;return nullptr;}));
-    assert(!allocated);
-    puts("PASS: direct UAV, copy fallback and excessive work rejected before output allocation");
-    puts("PASS: GPU coverage, fresh color, adaptive target, CS state restoration and fallback");
-    // A line of 2 around a square, and lines that the two sides cannot describe.
-    const auto line=[&](std::vector<D2D1_POINT_2F> p,float width,Outline& out){
-        Stroke s;
-        s.BeginFigure(p[0],D2D1_FIGURE_BEGIN_FILLED);
-        s.AddLines(p.data()+1,UINT(p.size()-1));
-        s.EndFigure(D2D1_FIGURE_END_CLOSED);
-        return s.sides(width/2,out);
-    };
-    for(const bool backwards:{false,true}){
-        Outline ring(9,9,color);
-        std::vector<D2D1_POINT_2F> square{{2,2},{7,2},{7,7},{2,7},{2,2}};
-        if(backwards)std::reverse(square.begin(),square.end());
-        assert(line(square,2,ring) && painter.paint(dc.Get(),ring.data,nowhere));
-        const D3D11_BOX box{0,0,0,9,9,1};
-        dc->CopySubresourceRegion(stage.Get(),0,0,0,0,painter.target.Get(),0,&box);
-        D3D11_MAPPED_SUBRESOURCE m{};
-        assert(SUCCEEDED(dc->Map(stage.Get(),0,D3D11_MAP_READ,0,&m)));
-        for(int y=0;y<9;y++)for(int x=0;x<9;x++){
-            const auto p=reinterpret_cast<const WORD*>(static_cast<BYTE*>(m.pData)+y*m.RowPitch)+4*x;
-            const bool in=x>=1 && x<8 && y>=1 && y<8,hole=x>=3 && x<6 && y>=3 && y<6;
-            assert(p[3]==(in && !hole?0x3c00:0));
-        }
-        dc->Unmap(stage.Get(),0);
-    }
-    Outline none(9,9,color);
-    assert(!line({{0,0},{8,0},{4,.2f}},1,none));                 // too sharp
-    assert(!line({{2,2},{3,2},{3,7},{2,7}},4,none));             // wider than the shape
-    puts("PASS: a line is painted between its two sides");
-    // Circles with a line, up to the size that is left to Direct2D. Every pixel within a quarter of the exact ring.
-    ComPtr<ID2D1Factory> factory;
-    assert(SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,factory.GetAddressOf())));
-    D3D11_TEXTURE2D_DESC big=d;
-    big.Width=big.Height=1024;
-    ComPtr<ID3D11Texture2D> all;
-    assert(SUCCEEDED(dev->CreateTexture2D(&big,nullptr,&all)));
-    const auto exact=[](double x,double y,double r){ // how much of a pixel is inside a circle around 0,0
-        const double far_=std::hypot(std::abs(x)+.5,std::abs(y)+.5),near_=std::hypot(std::max(std::abs(x)-.5,0.),std::max(std::abs(y)-.5,0.));
-        if(far_<=r)return 1.;
-        if(near_>=r)return 0.;
-        int in=0;
-        for(int i=0;i<16;i++)for(int j=0;j<16;j++)in+=std::hypot(x+(i-7.5)/16,y+(j-7.5)/16)<r;
-        return in/256.;
-    };
-    painter.adapter.Reset(); // how much video memory other programs leave must not decide this
-    for(const UINT size:{100u,280u,300u,480u,512u,513u}){
-        const float width=10,r=(size-width)/2,c=size/2.f;
-        ComPtr<ID2D1EllipseGeometry> circle;
-        Stroke stroke;
-        Outline ring(size,size,color);
-        assert(SUCCEEDED(factory->CreateEllipseGeometry(D2D1_ELLIPSE{{c,c},r,r},&circle)) && stroke.trace(circle.Get(),size,size));
-        Stroke fine;
-        assert(SUCCEEDED(circle->Simplify(D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES,nullptr,.0625f,&fine)));
-        if(size>512){assert(fine.points.size()>Stroke::most && !stroke.sides(width/2,ring));continue;}
-        assert((stroke.points.size()==fine.points.size())==(fine.points.size()<=Stroke::most)); // the usual ones stay as they were
-        assert(stroke.sides(width/2,ring) && painter.paint(dc.Get(),ring.data,nowhere));
-        const D3D11_BOX box{0,0,0,size,size,1};
-        dc->CopySubresourceRegion(all.Get(),0,0,0,0,painter.target.Get(),0,&box);
-        D3D11_MAPPED_SUBRESOURCE m{};
-        assert(SUCCEEDED(dc->Map(all.Get(),0,D3D11_MAP_READ,0,&m)));
-        double most=0,sum=0,want=0;
-        for(UINT y=0;y<size;y++)for(UINT x=0;x<size;x++){
-            const double alpha=DirectX::PackedVector::XMConvertHalfToFloat((reinterpret_cast<const WORD*>(static_cast<BYTE*>(m.pData)+y*m.RowPitch)+4*x)[3]);
-            const double e=exact(x+.5-c,y+.5-c,r+width/2)-exact(x+.5-c,y+.5-c,r-width/2);
-            most=std::max(most,std::abs(alpha-e));sum+=alpha;want+=e;
-        }
-        dc->Unmap(all.Get(),0);
-        printf("  circle of %u: %zu points, off by %.3f at most, area by %.3f%%\n",size,stroke.points.size(),most,100*std::abs(sum/want-1));
-        assert(most<.25 && std::abs(sum/want-1)<.002);
-    }
-    puts("PASS: large circles keep their line on the GPU");
+    ComPtr<ID3D11Texture2D> image;
+    ComPtr<ID3D11RenderTargetView> view,bound;
+    assert(SUCCEEDED(dev->CreateTexture2D(&d,nullptr,&image)) && SUCCEEDED(dev->CreateRenderTargetView(image.Get(),nullptr,&view)));
+    const D3D11_VIEWPORT area{1,2,30,40,0,1};
+    const UINT stride=20,offset=4;
+    const D3D11_BUFFER_DESC vertices{64,D3D11_USAGE_DEFAULT,D3D11_BIND_VERTEX_BUFFER};
+    ComPtr<ID3D11Buffer> hostBuffer;
+    assert(SUCCEEDED(dev->CreateBuffer(&vertices,nullptr,&hostBuffer)));
+    dc->OMSetRenderTargets(1,view.GetAddressOf(),nullptr);
+    dc->RSSetViewports(1,&area);
+    dc->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+    dc->IASetVertexBuffers(0,1,hostBuffer.GetAddressOf(),&stride,&offset);
+    dc->VSSetShader(painter.vs[painter.curved].Get(),nullptr,0);
+    assert(off(many,0,40,40)<.08);
+    ComPtr<ID3D11VertexShader> shader;ComPtr<ID3D11PixelShader> pixel;ComPtr<ID3D11BlendState> blend;ComPtr<ID3D11Buffer> buffer;ComPtr<ID3D11InputLayout> layout;
+    D3D11_PRIMITIVE_TOPOLOGY topology{};
+    D3D11_VIEWPORT gotArea{};
+    UINT gotStride{},gotOffset{},one=1;
+    dc->OMGetRenderTargets(1,&bound,nullptr);dc->OMGetBlendState(&blend,nullptr,nullptr);
+    dc->VSGetShader(&shader,nullptr,nullptr);dc->PSGetShader(&pixel,nullptr,nullptr);
+    dc->IAGetPrimitiveTopology(&topology);dc->IAGetInputLayout(&layout);dc->IAGetVertexBuffers(0,1,&buffer,&gotStride,&gotOffset);
+    dc->RSGetViewports(&one,&gotArea);
+    assert(bound==view && !blend && shader==painter.vs[painter.curved] && !pixel && !layout && topology==D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+    assert(buffer==hostBuffer && gotStride==stride && gotOffset==offset && one==1 && !memcmp(&area,&gotArea,sizeof area));
+    dc->ClearState();
+    puts("PASS: figures with corners, inlets and curves cover what they should, and the host's state survives");
 }
 void testTexts(ID3D11Device* dev){
     constexpr UINT size=64;
@@ -590,7 +700,7 @@ void testTexts(ID3D11Device* dev){
     // Fractional edges, a hole, a transform and an opacity.
     begin();
     auto ring=polygon({box(4.25f,4,20,20.5f),{{8,8},{8,16},{16,16},{16,8}}});
-    assert(painter.draw(ring.Get(),still,red,{},0) && painter.edges.size()==4); // without the level edges
+    assert(painter.draw(ring.Get(),still,red,{},0) && painter.parts.size()==8);
     assert(painter.draw(polygon({box(0,0,4,2)}).Get(),{0,2,-2,0,40,10},half,{},0));
     read();
     assert(near_(4,10,0,.75f) && near_(4,10,3,.75f) && near_(6,6,0,1) && near_(10,20,3,.5f) && near_(12,12,3,0) && near_(3,10,3,0) && near_(20,10,3,0));
@@ -614,6 +724,25 @@ void testTexts(ID3D11Device* dev){
     double area=0;
     for(size_t i=3;i<px.size();i+=4)area+=px[i]*2;
     assert(std::abs(area-3.14159265*20.3*20.3)<4);
+    // Curves as large as the mask have all of their edges: a window of 64 pixels in eight places of a circle.
+    GlyphOutline large;
+    large.sink.BeginFigure({900,0},D2D1_FIGURE_BEGIN_FILLED);
+    for(const float to:{-900.f,900.f}){
+        const D2D1_ARC_SEGMENT arc{{to,0},{900,900},0,D2D1_SWEEP_DIRECTION_CLOCKWISE,D2D1_ARC_SIZE_LARGE};
+        large.sink.AddArc(&arc);
+    }
+    large.sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+    for(int i=0;i<8;i++){
+        const float x=32-900*std::cos(i*.7853982f+.1f),y=32-900*std::sin(i*.7853982f+.1f);
+        begin();
+        assert(painter.draw(large,{1,0,0,1,x,y},half,{},0));
+        read();
+        double got=0,want=0;
+        for(size_t k=3;k<px.size();k+=4)got+=px[k]*2;
+        for(UINT v=0;v<size*8;v++)for(UINT u=0;u<size*8;u++)want+=std::hypot((u+.5)/8-x,(v+.5)/8-y)<900?1/64.:0;
+        if(std::abs(got-want)>=6)printf("  a window at %d: %.1f, expected %.1f\n",i,got,want);
+        assert(std::abs(got-want)<6);
+    }
     // More glyphs than the mask holds, in several flushes and ring buffer turns.
     for(int pass=0;pass<40;pass++){
         begin();
@@ -629,11 +758,25 @@ void testTexts(ID3D11Device* dev){
     }
     // Too large for the mask: refused without a trace.
     begin();
-    assert(!painter.draw(polygon({box(0,0,3000,10)}).Get(),still,red,{},0) && painter.glyphs.empty() && painter.edges.empty());
+    assert(!painter.draw(polygon({box(0,0,3000,10)}).Get(),still,red,{},0) && painter.glyphs.empty() && painter.parts.empty());
     // The host's state survives.
     dc->OMSetRenderTargets(1,view.GetAddressOf(),nullptr);
     dc->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
     dc->VSSetShader(painter.glyphVs.Get(),nullptr,0);
+    ComPtr<ID3D11RasterizerState> cut,raster;ComPtr<ID3D11ShaderResourceView> read_;
+    D3D11_RASTERIZER_DESC lines{D3D11_FILL_WIREFRAME,D3D11_CULL_FRONT};
+    assert(SUCCEEDED(dev->CreateRasterizerState(&lines,&cut)));
+    dc->RSSetState(cut.Get());
+    ComPtr<ID3D11Texture2D> picture;ComPtr<ID3D11ShaderResourceView> hostPicture;
+    const D3D11_TEXTURE2D_DESC little{4,4,1,1,DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_SHADER_RESOURCE};
+    assert(SUCCEEDED(dev->CreateTexture2D(&little,nullptr,&picture)) && SUCCEEDED(dev->CreateShaderResourceView(picture.Get(),nullptr,&hostPicture)));
+    dc->PSSetShaderResources(0,1,hostPicture.GetAddressOf());
+    ComPtr<ID3D11Buffer> order,gotOrder;
+    const D3D11_BUFFER_DESC orderSize{64,D3D11_USAGE_DEFAULT,D3D11_BIND_INDEX_BUFFER};
+    DXGI_FORMAT orderFormat{};
+    UINT orderStart{};
+    assert(SUCCEEDED(dev->CreateBuffer(&orderSize,nullptr,&order)));
+    dc->IASetIndexBuffer(order.Get(),DXGI_FORMAT_R32_UINT,8);
     assert(painter.draw(ring.Get(),still,red,{},0));
     painter.flush();
     ComPtr<ID3D11RenderTargetView> bound;ComPtr<ID3D11VertexShader> shader;ComPtr<ID3D11BlendState> blend;
@@ -642,7 +785,17 @@ void testTexts(ID3D11Device* dev){
     dc->OMGetBlendState(&blend,nullptr,nullptr);
     dc->VSGetShader(&shader,nullptr,nullptr);
     dc->IAGetPrimitiveTopology(&topology);
-    assert(bound==view && shader==painter.glyphVs && !blend && topology==D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
+    dc->RSGetState(&raster);
+    dc->PSGetShaderResources(0,1,&read_);
+    dc->IAGetIndexBuffer(&gotOrder,&orderFormat,&orderStart);
+    assert(gotOrder==order && orderFormat==DXGI_FORMAT_R32_UINT && orderStart==8);
+    assert(bound==view && shader==painter.glyphVs && !blend && topology==D3D11_PRIMITIVE_TOPOLOGY_LINELIST && raster==cut && read_==hostPicture);
+    dc->PSSetShaderResources(0,1,std::array<ID3D11ShaderResourceView*,1>{}.data());
+    assert(painter.draw(ring.Get(),still,red,{},0));
+    painter.flush();
+    read_.Reset();
+    dc->PSGetShaderResources(0,1,&read_);
+    assert(!read_);
     dc->ClearState();
     puts("PASS: text coverage, holes, round outlines, order, curves, mask turnover and host state");
 }
@@ -652,8 +805,10 @@ void testOutlines(){
     assert(SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,factory.GetAddressOf())) &&
            SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,__uuidof(IDWriteFactory),reinterpret_cast<IUnknown**>(write.GetAddressOf()))) &&
            SUCCEEDED(write->GetSystemFontCollection(&fonts)));
-    const D2D1_MATRIX_3X2_F turned{.8f,.6f,-.6f,.8f,31.7f,-12.4f};
+    const D2D1_MATRIX_3X2_F turned{.8f,.6f,-.6f,.8f,531.7f,487.6f};
     size_t glyphs=0,segments=0;
+    TextPainter painter;
+    painter.width=painter.height=1000;
     for(auto name:{L"Yu Gothic UI",L"Segoe UI",L"MS Gothic"}){
         UINT32 index{};BOOL there{};
         assert(SUCCEEDED(fonts->FindFamilyName(name,&index,&there)));
@@ -672,49 +827,148 @@ void testOutlines(){
             assert(SUCCEEDED(factory->CreatePathGeometry(&stored)) && SUCCEEDED(factory->CreatePathGeometry(&copy)));
             fill(stored.Get());fill(&direct);
             assert(direct.copyTo(copy.Get()));
-            std::vector<TextPainter::Edge> a,b,c;
-            TextPainter::Flatten x(a,turned),y(b,turned),z(c,turned);
-            assert(SUCCEEDED(stored->Stream(&x)) && SUCCEEDED(copy->Stream(&z)));
-            direct.replay(y);
-            assert(x.valid && y.valid && a.size()==b.size() && a.size()==c.size() &&
-                   (a.empty() || (!memcmp(a.data(),b.data(),a.size()*sizeof a[0]) && !memcmp(a.data(),c.data(),a.size()*sizeof a[0]))));
+            std::vector<TextPainter::Part> got[3];
+            for(int i=0;i<3;i++){
+                painter.x=painter.y=painter.row=0;
+                assert(i==1?painter.draw(direct,turned,{},{},2):painter.draw(i?copy.Get():stored.Get(),turned,{},{},2));
+                got[i].assign(painter.parts.data(),painter.parts.data()+painter.parts.size());
+                if(i==1 && !got[1].empty()){ // the box, one point at a time
+                    float x0=1e9f,y0=1e9f,x1=-1e9f,y1=-1e9f;
+                    for(size_t c=0;c<direct.sink.curves.size();c++)for(auto p:direct.sink.curves[c].points){x0=std::min(x0,p.x);x1=std::max(x1,p.x);y0=std::min(y0,p.y);y1=std::max(y1,p.y);}
+                    const float mx=(x0+x1)/2*.8f-(y0+y1)/2*.6f+531.7f,my=(x0+x1)/2*.6f+(y0+y1)/2*.8f+487.6f,rx=(x1-x0)/2*.8f+(y1-y0)/2*.6f,ry=(x1-x0)/2*.6f+(y1-y0)/2*.8f;
+                    const auto& box=painter.glyphs.back();
+                    const auto around=[](float at,float want){return at<=want-1 && at>want-4;}; // half the line, and whole pixels
+                    assert(around(box.x0,mx-rx) && around(box.y0,my-ry) && around(-box.x1,-mx-rx) && around(-box.y1,-my-ry));
+                }
+                painter.parts.clear();painter.glyphs.clear();
+            }
+            const auto& a=got[0];
+            assert(a.size()==got[1].size() && a.size()==got[2].size() &&
+                   (a.empty() || (!memcmp(a.data(),got[1].data(),a.size()*sizeof a[0]) && !memcmp(a.data(),got[2].data(),a.size()*sizeof a[0]))));
             ++glyphs;segments+=a.size();
         }
     }
     assert(segments);
-    printf("PASS: %zu glyph outlines, %zu segments identical with and without Direct2D\n",glyphs,segments);
+    // Arcs and quadratic curves, which only figures have, enclose what they enclose in Direct2D.
+    std::mt19937 random(5);
+    const auto pick=[&](float a,float b){return std::uniform_real_distribution<float>(a,b)(random);};
+    for(int i=0;i<4000;i++){
+        const D2D1_POINT_2F a{pick(0,300),pick(0,300)},b{pick(0,300),pick(0,300)},c{pick(0,300),pick(0,300)};
+        const float reach=std::hypot(b.x-a.x,b.y-a.y)/2,rx=i%4?pick(1,300):reach,ry=i%3 && i%4?pick(1,300):rx;
+        const D2D1_ARC_SEGMENT arc{b,{rx,ry},i%5?0:pick(-180,180),D2D1_SWEEP_DIRECTION(i&1),D2D1_ARC_SIZE(i>>1&1)};
+        const D2D1_QUADRATIC_BEZIER_SEGMENT curve{c,a};
+        GlyphOutline ours;
+        ComPtr<ID2D1PathGeometry> theirs,copy;
+        assert(SUCCEEDED(factory->CreatePathGeometry(&theirs)) && SUCCEEDED(factory->CreatePathGeometry(&copy)));
+        for(ID2D1PathGeometry* path:{static_cast<ID2D1PathGeometry*>(&ours),theirs.Get()}){
+            ComPtr<ID2D1GeometrySink> sink;
+            assert(SUCCEEDED(path->Open(&sink)));
+            sink->BeginFigure(a,D2D1_FIGURE_BEGIN_FILLED);
+            sink->AddArc(arc);
+            sink->AddQuadraticBezier(curve);
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+            assert(SUCCEEDED(sink->Close()));
+        }
+        assert(ours.sink.valid && ours.copyTo(copy.Get()));
+        float area[2]{},more=0;
+        D2D1_RECT_F box[2]{};
+        assert(SUCCEEDED(theirs->ComputeArea(nullptr,.01f,&area[0])) && SUCCEEDED(copy->ComputeArea(nullptr,.01f,&area[1])));
+        assert(SUCCEEDED(theirs->GetBounds(nullptr,&box[0])) && SUCCEEDED(copy->GetBounds(nullptr,&box[1])));
+        for(auto side:{&D2D1_RECT_F::left,&D2D1_RECT_F::top,&D2D1_RECT_F::right,&D2D1_RECT_F::bottom})more=std::max(more,std::abs(box[0].*side-box[1].*side));
+        // Direct2D takes 90 degrees at once, which is off by .03% of the radius.
+        const float wide=box[0].right-box[0].left,high=box[0].bottom-box[0].top;
+        assert(more<.05f+.0006f*std::max(wide,high) && std::abs(area[0]-area[1])<1+wide*high*.001f);
+    }
+    printf("PASS: %zu glyph outlines, %zu curves identical with and without Direct2D\n",glyphs,segments);
 }
 void testTags(){
     TagPattern tag;
-    for(auto p:{L"^@[+-][BIS]+?>",L"^//(?:(?!<//)(.|\n))*?//>",L"^<\\?[^<>]*\\?>$",L"a",L"^(ab)*>",L"^a(b",L"^\\\\."})assert(!tag.load(p));
+    for(auto p:{L"^<\\?[^<>]*\\?>$",L"^[BIS]+?B>"})assert(!tag.load(p) || !tag.simple);
+    for(auto p:{L"a",L"^(ab)*>",L"^\\\\.",L"^a|b(.)",L"^a*?."})assert(!tag.load(p));
     std::mt19937 random(1);
-    const std::wstring body=L"0123.,,,>>>+-*BISfFgwh#ab\n<\x5b57\x3042 ";
-    size_t matched=0;
+    const std::wstring body=L"0123.,,,>>>+-*BISfFgwh#ab\n<\x5b57\x3042 \r\x2028";
+    size_t matched=0,never=0;
     for(auto p:{L"^\\$([^,>]*)?>",L"^s([*+-]?[0-9.]+)?(?:,([^,>]*))?(?:,([BIS]*))?(?:,([0-9.]+))?>",L"^@([^,>]*)?(?:,([0-9]*)([BIS]*))?>",
                 L"^g(w|h)([+-]?[0-9.]+)?>",L"^r([0-9.]+)?>",L"^p([+-]?[0-9.]+)?(?:,([+-]?[0-9.]+))?(?:,([+-]?[0-9.]+))?>",L"^t(w|h|r)([+-]?[0-9.]+)?>",
-                L"^!([0-9.]+)?([+])?>",L"^w([*]?[0-9.]+)>",L"^c([*]?[0-9.]+)?>",L"^&([^,>]+)(?:,([0-9.]+))?>",L"^#([^,>]*)?(?:,([^,>]*))?>",L"^[0-9a-fA-F]{6}$"}){
+                L"^@[+-][BIS]+?>",L"^//(?:(?!<//)(.|\n))*?//>",L"^!([0-9.]+)?([+])?>",L"^w([*]?[0-9.]+)>",L"^c([*]?[0-9.]+)?>",L"^&([^,>]+)(?:,([0-9.]+))?>",L"^#([^,>]*)?(?:,([^,>]*))?>",L"^[0-9a-fA-F]{6}$"}){
         assert(tag.load(p));
         const std::wregex expected(p);
         const wchar_t head=p[1]==L'\\'?p[2]:p[1];
         for(int i=0;i<40000;i++){
             std::wstring s;
-            if(head!=L'[')s+=head;
-            for(auto n=random()%14;n--;)s+=body[random()%body.size()];
+            if(head!=L'[' && random()%8)s+=head;
+            for(auto n=random()%64?random()%14:300;n--;)s+=body[random()%body.size()];
             if(random()%2)s+=L'>';
             if(head==L'[' && random()%2){s.clear();for(int n=6;n--;)s+=L"0123456789abcdefABCDEFg"[random()%23];}
             const auto first=s.c_str(),last=first+s.size();
             TagPattern::Range m[TagPattern::groupLimit];
             std::wcmatch e;
-            const bool found=std::regex_search(first,last,e,expected) && e[0].first==first;
-            assert(tag.match(first,last,m)==found);
-            if(!found)continue;
+            const bool any=std::regex_search(first,last,e,expected),found=any && e[0].first==first;
+            assert(tag.match(first,last,m)==(found && tag.simple));
+            if(!found && tag.never(first,last)){
+                assert(!any && s.find_first_of(L"\n\r\x2028\x2029")==s.npos); // the host's library lets ^ and $ match there
+                ++never;
+            }
+            if(!found || !tag.simple)continue;
             ++matched;
             assert(int(e.size())==tag.groups);
             for(int g=0;g<tag.groups;g++)
                 assert(e[g].matched==(m[g].first!=nullptr) && (!e[g].matched || (e[g].first==m[g].first && e[g].second==m[g].last)));
         }
     }
-    printf("PASS: %zu control codes matched like std::wregex\n",matched);
+    // Patterns that the host does not have, but could: a match that may end anywhere, and as early as it can.
+    for(auto p:{L"^c(a{2})?",L"^a+?",L"^[^c]+?$",L"^a*",L"^(ab|c)?",L"^a?b?",L"^[ab]+?c",L"^x[ab]*?>$"}){
+        if(!tag.load(p) || !tag.simple)continue;
+        const std::wregex expected(p);
+        for(int i=0;i<20000;i++){
+            std::wstring s;
+            for(auto n=random()%8;n--;)s+=L"aabbccx>"[random()%8];
+            const auto first=s.c_str(),last=first+s.size();
+            TagPattern::Range m[TagPattern::groupLimit];
+            std::wcmatch e;
+            const bool any=std::regex_search(first,last,e,expected),found=any && e[0].first==first;
+            assert(tag.match(first,last,m)==found && (!found || (m[0].last==e[0].second)) && (found || !any || !tag.never(first,last)));
+        }
+    }
+    assert(!tag.load(L"^[^c]+?$") || !tag.simple); // it would end in front of the first line break
+    const auto start=[](const wchar_t* p,std::regex_constants::syntax_option_type how=std::regex_constants::ECMAScript){
+        const std::wregex r(p,how);
+        return std::wstring(beginning(*reinterpret_cast<void* const*>(&r)));
+    };
+    assert(start(L"<\\?([^\\x00]*?)\\?>")==L"<?" && start(L"\\{(.+?)\\}")==L"{" && start(L"abc")==L"abc" && start(L"abc*")==L"ab");
+    for(auto p:{L"a*b",L"a|b",L"(a)b",L"[ab]c",L"^a",L"",L".a",L"a?"})assert(start(p).empty());
+    assert(start(L"abc",std::regex_constants::icase).empty() && beginning(nullptr).empty());
+    printf("PASS: %zu control codes matched like std::wregex, %zu told not to\n",matched,never);
+}
+void testRectangles(ID3D11Device* dev){
+    ComPtr<ID3D11DeviceContext> dc;
+    dev->GetImmediateContext(&dc);
+    D3D11_BUFFER_DESC d{160,D3D11_USAGE_STAGING,0,D3D11_CPU_ACCESS_READ};
+    ComPtr<ID3D11Buffer> stage;
+    assert(SUCCEEDED(dev->CreateBuffer(&d,nullptr,&stage)));
+    std::mt19937 random(5);
+    Rectangles kept;
+    std::vector<std::array<float,40>> all(300); // more than are kept
+    for(auto& a:all)for(auto& f:a)f=float(random()%5);
+    ID3D11Buffer* at{};
+    for(int i=0;i<3000;i++){
+        const auto& corners=all[i<1500?random()%all.size():random()%8];
+        const UINT bytes=random()%2?160:112;
+        assert(kept.put(dc.Get(),corners.data(),bytes,&at));
+        const auto before=at;
+        assert(kept.put(dc.Get(),corners.data(),bytes,&at) && at==before);
+        D3D11_BUFFER_DESC now;
+        at->GetDesc(&now);
+        const D3D11_BOX part{0,0,0,bytes,1,1};
+        dc->CopySubresourceRegion(stage.Get(),0,0,0,0,at,0,&part);
+        D3D11_MAPPED_SUBRESOURCE m;
+        assert(now.ByteWidth==bytes && SUCCEEDED(dc->Map(stage.Get(),0,D3D11_MAP_READ,0,&m)) && !memcmp(m.pData,corners.data(),bytes));
+        dc->Unmap(stage.Get(),0);
+    }
+    assert(!kept.put(dc.Get(),all[0].data(),176,&at));
+    kept.clear();
+    assert(!at->Release()); // only ours is left
+    puts("PASS: the corners of every rectangle are in the buffer it is drawn from");
 }
 // Stands for the host: a list whose drawing makes a new buffer each time, and the conversion of a material.
 ComPtr<ID3D11DeviceContext> modelContext;
@@ -741,6 +995,9 @@ template<int skip>void hostDraw(ModelList* list){
 }
 void testModels(ID3D11Device* dev){
     dev->GetImmediateContext(&modelContext);
+    ComPtr<ID3D11VertexShader> any; // the GPU hangs when it is told to draw without one
+    assert(SUCCEEDED(dev->CreateVertexShader(quadCode,sizeof quadCode,nullptr,&any)));
+    modelContext->VSSetShader(any.Get(),nullptr,0);
     const void* functions[25]{nullptr,nullptr,reinterpret_cast<const void*>(&hostDraw<12>),reinterpret_cast<const void*>(&hostDraw<0>)};
     const void* second[25]; // the kind of list with a picture
     memcpy(second,functions,sizeof second);
@@ -1013,6 +1270,31 @@ template<int library>void testScripts(const wchar_t* file){
     assert(parses("local t={\"}\"};","return t[1]..a")==20);
     assert(parses("local t={1,--2};","\n} return #t")==20);
     assert(parses("local t={1;","return a")==20);
+    // Numbers in every form, and a last one that is no number. Not with a 0 before them, as lua.dll takes -0 for the same.
+    for(auto n:{"1.","007","1e5","-0","-0.000000","0.1","-12.345678","123456789012345","1234567890123456","12345678901234567","0.12345678901234","0.12345678901234567","9007199254740993","1e400","0x10","3.14159265358979","-2.5e-3","1.5.2"})
+        for(int i=1;i<5;i++){const auto s="local z="+std::to_string(i)+";local a="+std::string(n)+";return string.format('%.17g',a)..z";assert(run(L,s,true)==run(R,s,false));}
+    // Sources of every length up to the end of a page that cannot be read past, and others that differ in one character.
+    std::mt19937 random(9);
+    SYSTEM_INFO system;
+    GetSystemInfo(&system);
+    const size_t page=system.dwPageSize;
+    const auto pages=static_cast<char*>(VirtualAlloc(nullptr,page*2,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE));
+    DWORD before;
+    assert(pages && VirtualProtect(pages+page,page,PAGE_NOACCESS,&before));
+    const auto atEnd=[&](const std::string& s){
+        const auto p=pages+page-s.size()-1;
+        memcpy(p,s.c_str(),s.size()+1);
+        top(L,0);
+        assert(!Kept::get(L,p) && !pcall(L,0,1,0));
+        return std::string(str(L,-1,nullptr));
+    };
+    for(int n=0;n<300;n++){
+        const std::string s="local a=1.5;return a..'"+std::string(n,'x');
+        for(int i=0;i<3;i++)assert(atEnd(s+"'")=="1.5"+std::string(n,'x'));
+        assert(atEnd(s+"y'")=="1.5"+std::string(n,'x')+"y");
+        if(n){auto other=s;other[s.size()-1-random()%n]='z';assert(atEnd(other+"'").find('z')!=std::string::npos);}
+    }
+    VirtualFree(pages,0,MEM_RELEASE);
     Kept::forget(L);close(L);
     for(int i=0;i<600;i++)for(int j=0;j<2;j++){const auto s="local a=1.5;return a+"+std::to_string(i);assert(run(R,s,true)==run(R,s,false));} // more than are kept
     Kept::forget(R);close(R);
@@ -1038,7 +1320,7 @@ void testTrace(ID3D11Device* dev){
         assert(*reinterpret_cast<void**>(dc.Get())!=methods);
         for(int i=0;i<40;i++){
             preview::commands.frame();
-            blit.draw(dc.Get(),target.Get(),view.Get(),{0,0,64,32});
+            blit.draw(dc.Get(),target.Get(),view.Get(),64,32,{0,0,64,32});
             dc->OMSetRenderTargets(0,nullptr,nullptr);
             dc->CopyResource(from.Get(),to.Get());
             dc->Flush();Sleep(1);
@@ -1149,4 +1431,6 @@ int main(){
     testBlit(dev.Get());
     testTexts(dev.Get());
     testModels(dev.Get());
+    testRectangles(dev.Get());
+    assert(dev->GetDeviceRemovedReason()==S_OK);
 }

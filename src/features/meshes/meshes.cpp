@@ -1,13 +1,20 @@
 #include "meshes.h"
 #include "models.h"
+#include "rectangles.h"
 #include "host.h"
 #include "meshes.hooks.h"
 #include <intrin.h>
 namespace vertices {
 // The host draws every rectangle from one vertex buffer per format and rewrites it with UpdateSubresource before each
-// draw. The GPU then stops until the draw before has read it. Discarding the old contents needs no wait.
+// draw. The GPU then stops until the draw before has read it. Take one that has the contents already, or discard the old
+// ones, which needs no wait.
 std::atomic<bool> freshVertices{true};
+preview::Rectangles rectangles;
 bool sendVertices(Vertices* v,UINT stride){
+    if(freshVertices && v->count()==4 && rectangles.put(hostContext(),v->data(),4*stride,&v->buffer())){
+        v->stride()=stride;
+        return true;
+    }
     const D3D11_BUFFER_DESC wanted{v->count()*stride,D3D11_USAGE_DYNAMIC,D3D11_BIND_VERTEX_BUFFER,D3D11_CPU_ACCESS_WRITE,0,0};
     if(v->buffer()){
         D3D11_BUFFER_DESC desc;
@@ -35,7 +42,7 @@ bool sendVertices(Vertices* v,UINT stride){
 void sendPositions(Vertices* v){if(!sendVertices(v,0x1c))original::sendPositions(v);}
 void sendNormals(Vertices* v){if(!sendVertices(v,0x28))original::sendNormals(v);}
 Setting settings[]{{IDC_VERTICES,L"Vertices",{{"vertices",&freshVertices}},[]{return added;}}};
-const Feature feature{.add=add,.settings=settings};
+const Feature feature{.add=add,.settings=settings,.turn=[](bool playing,bool){if(!playing)rectangles.clear();},.closed=[]{rectangles.clear();}};
 }
 namespace models {
 // The host prepares the vertices of a model file again for every draw. See models.h.

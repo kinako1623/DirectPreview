@@ -7,8 +7,11 @@
 #include <algorithm>
 #include <cmath>
 #include <optional>
+#include <utility>
 #include "quad.h"
 #include "pixel.h"
+#include "samePixel.h"
+#include "host_state.h"
 #include "trace.h"
 
 namespace preview {
@@ -56,39 +59,56 @@ struct StartGate {
 inline size_t soundPieces(double fps,double speed){return size_t(std::clamp(std::ceil(fps*speed*2/64),1.,64.));}
 struct Blit {
     ComPtr<ID3D11VertexShader> vs;
-    ComPtr<ID3D11PixelShader> ps;
+    ComPtr<ID3D11PixelShader> ps,same; // to make a picture smaller, or not
     ComPtr<ID3D11SamplerState> sampler;
-    ComPtr<ID3D11Buffer> size; // of the output
+    ComPtr<ID3D11Buffer> size; // what the shader has to know of the sizes
     bool init(ID3D11Device* dev) {
         D3D11_SAMPLER_DESC s{};
         s.Filter=D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
         s.AddressU=s.AddressV=s.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;
         s.MaxLOD=D3D11_FLOAT32_MAX;
         s.ComparisonFunc=D3D11_COMPARISON_NEVER;
-        const D3D11_BUFFER_DESC b{16,D3D11_USAGE_DEFAULT,D3D11_BIND_CONSTANT_BUFFER};
+        const D3D11_BUFFER_DESC b{32,D3D11_USAGE_DEFAULT,D3D11_BIND_CONSTANT_BUFFER};
         return SUCCEEDED(dev->CreateVertexShader(quadCode,sizeof quadCode,nullptr,&vs)) &&
             SUCCEEDED(dev->CreatePixelShader(pixelCode,sizeof pixelCode,nullptr,&ps)) &&
+            SUCCEEDED(dev->CreatePixelShader(samePixelCode,sizeof samePixelCode,nullptr,&same)) &&
             SUCCEEDED(dev->CreateSamplerState(&s,&sampler)) && SUCCEEDED(dev->CreateBuffer(&b,nullptr,&size));
     }
-    void draw(ID3D11DeviceContext* dc,ID3D11RenderTargetView* target,ID3D11ShaderResourceView* view,Rect area) {
+    // w, h: the size of the picture behind view.
+    void draw(ID3D11DeviceContext* dc,ID3D11RenderTargetView* target,ID3D11ShaderResourceView* view,UINT w,UINT h,Rect area) {
         D3D11_VIEWPORT vp{float(area.x),float(area.y),float(area.w),float(area.h),0,1};
         dc->RSSetViewports(1,&vp);
         dc->OMSetRenderTargets(1,&target,nullptr);
         dc->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         dc->VSSetShader(vs.Get(),nullptr,0);
-        dc->PSSetShader(ps.Get(),nullptr,0);
-        dc->PSSetSamplers(0,1,sampler.GetAddressOf());
-        const float output[4]{vp.Width,vp.Height};
-        dc->UpdateSubresource(size.Get(),0,nullptr,output,0,0);
-        dc->PSSetConstantBuffers(0,1,size.GetAddressOf());
+        dc->PSSetShader((vp.Width>=w && vp.Height>=h?same:ps).Get(),nullptr,0);
+        dc->PSSetSamplers(15,1,sampler.GetAddressOf());
+        const float sizes[]{w/vp.Width,h/vp.Height,1.f/w,1.f/h,float(w),float(h),vp.Width/w,vp.Height/h}; // see present.hlsl
+        dc->UpdateSubresource(size.Get(),0,nullptr,sizes,0,0);
+        dc->PSSetConstantBuffers(13,1,size.GetAddressOf());
         dc->PSSetShaderResources(0,1,&view);
         dc->Draw(3,0);
         ID3D11ShaderResourceView* none{};
         dc->PSSetShaderResources(0,1,&none);
     }
 };
+// The view of the texture it was last asked for. The view keeps the texture, so no other can get its address.
+struct LastView {
+    ComPtr<ID3D11ShaderResourceView> view;
+    ID3D11Texture2D* of{};
+    ID3D11ShaderResourceView* get(ID3D11Device* dev,ID3D11Texture2D* t){
+        if(t==of)return view.Get();
+        of=nullptr;
+        if(FAILED(dev->CreateShaderResourceView(t,nullptr,view.ReleaseAndGetAddressOf())))return nullptr;
+        of=t;
+        return view.Get();
+    }
+};
 struct Frame {
     void* key{};
+    bool skipped=false; // was never shown, so its lock still waits for the reader
+    bool held=false;    // its lock was taken ahead
+    UINT64 pushed{};    // which frame it was in last
     UINT w{},h{};
     ComPtr<ID3D11Texture2D> write,read;
     ComPtr<IDXGIKeyedMutex> producer,consumer;
@@ -131,18 +151,17 @@ struct Queue {
     BENCH(size_t peakBytes{};)
     bool full{};
     ComPtr<ID3D11Device> src,dst;
-    ComPtr<ID3D11DeviceContext> encoder,screen,commands;
+    ComPtr<ID3D11DeviceContext> encoder,screen;
     ComPtr<ID3D11Texture2D> staging;
     Blit scale;
+    LastView picture;
     ComPtr<ID3D11Fence> fence;
     ComPtr<ID3D11DeviceContext4> marker;
     UINT64 pushed{};
     ~Queue(){if(screen)screen->ClearState();}
     bool setBox(Rect box) {
         auto r=storage(box,width,height);
-        if(!commands && (UINT(r.w)!=width || UINT(r.h)!=height)){
-            if(!scale.init(src.Get()) || FAILED(src->CreateDeferredContext(0,&commands)))return false;
-        }
+        if(!scale.size && (UINT(r.w)!=width || UINT(r.h)!=height) && !scale.init(src.Get()))return false;
         storedW=r.w;storedH=r.h;
         return true;
     }
@@ -168,20 +187,22 @@ struct Queue {
         return nullptr;
     }
     void forget(void* key) {
-        // The player may discard late frames without presenting them.
-        if(auto f=find(key))*f={};
+        // The player may discard late frames without presenting them. Making another texture takes longer than using it again.
+        if(auto f=find(key)){f->key=nullptr;f->skipped=true;}
     }
     Frame* claim() {
         full=false;
-        Frame* empty=nullptr;
+        Frame *empty=nullptr,*free=nullptr;
         size_t allocated=0;
         for(auto& f:slots) {
             if(!f.key && f.view && (f.w!=storedW || f.h!=storedH))f={};
             if(f.view){
-                if(!f.key)return &f;
+                if(f.held)return &f;
+                if(!f.key && (!free || f.pushed<free->pushed))free=&f; // the GPU is done with it for the longest time
                 allocated+=size_t(f.w)*f.h*4;
             } else empty=&f;
         }
+        if(free)return free;
         allocated+=size_t(storedW)*storedH*4;
         if(!empty || allocated>budget){full=true;return nullptr;}
         if(!empty->open(src.Get(),dst.Get(),storedW,storedH)){*empty={};return nullptr;}
@@ -190,26 +211,35 @@ struct Queue {
     }
     // Before push(). Taking the keyed mutex flushes the context, which is why it is a step of its own: the GPU is timed after it.
     bool acquire(Frame* f) {
-        if(f && f->producer && f->producer->AcquireSync(0,5)==S_OK)return true;
-        if(f)*f={};
+        if(!f)return false;
+        if(std::exchange(f->held,false) || take(*f,5))return true;
+        *f={};
         return false;
+    }
+    static bool take(Frame& f,DWORD ms) {
+        if(!f.producer || f.producer->AcquireSync(f.skipped?1:0,ms)!=S_OK)return false;
+        f.skipped=false;
+        return true;
     }
     bool push(Frame* f,void* key,ID3D11Texture2D* rgba) {
         if(!f)return false;
         if(!key || !rgba || f->w!=storedW || f->h!=storedH){*f={};return false;}
-        ComPtr<ID3D11CommandList> list;
         if(storedW!=width || storedH!=height){
-            ComPtr<ID3D11ShaderResourceView> view;
-            if((!f->output && FAILED(src->CreateRenderTargetView(f->write.Get(),nullptr,&f->output))) ||
-               FAILED(src->CreateShaderResourceView(rgba,nullptr,&view))){*f={};return false;}
-            scale.draw(commands.Get(),f->output.Get(),view.Get(),{0,0,int(storedW),int(storedH)});
-            if(FAILED(commands->FinishCommandList(FALSE,&list))){*f={};return false;}
+            const auto view=picture.get(src.Get(),rgba);
+            if(!view || (!f->output && FAILED(src->CreateRenderTargetView(f->write.Get(),nullptr,&f->output)))){*f={};return false;}
+            HostState keep(encoder.Get(),true);
+            encoder->RSSetState(nullptr);
+            encoder->OMSetBlendState(nullptr,nullptr,~0u);
+            scale.draw(encoder.Get(),f->output.Get(),view,width,height,{0,0,int(storedW),int(storedH)});
         }
-        if(list)encoder->ExecuteCommandList(list.Get(),TRUE);
         else encoder->CopyResource(f->write.Get(),rgba);
-        if(marker)marker->Signal(fence.Get(),++pushed); // ReleaseSync submits it with the frame
+        ++pushed;
+        if(marker)marker->Signal(fence.Get(),pushed); // ReleaseSync submits it with the frame
         if(FAILED(f->producer->ReleaseSync(1))){*f={};return false;}
         f->key=key;
+        f->pushed=pushed;
+        // Take the next one while there is nothing to flush. At the end of a frame it costs as much as all else here.
+        if(const auto next=claim())next->held=take(*next,0);
         return true;
     }
     // The end of the frame that many before the last one pushed.
@@ -291,7 +321,7 @@ struct Screen {
             constexpr float black[]{0,0,0,1};
             dc->ClearRenderTargetView(target.Get(),black);
         }
-        blit.draw(dc,target.Get(),f.view.Get(),area);
+        blit.draw(dc,target.Get(),f.view.Get(),f.w,f.h,area);
         if(FAILED(f.consumer->ReleaseSync(0)))return false;
         BENCH(timeline.add("present_begin");)
         if(FAILED(chain->Present(0,0)))return false;

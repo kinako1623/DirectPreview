@@ -117,6 +117,7 @@ struct GpuClock {
 // the window go before the queue, whose context still has the picture of the window set.
 struct Playback {
     preview::Queue queue;
+    preview::LastView target; // the host's
     std::optional<ColorTarget> color;
     preview::Screen screen;
     Counts stats;
@@ -151,16 +152,16 @@ bool fitted(){
 }
 bool send(void* out,Target* src) {
     using namespace preview;
-    auto& [queue,color,screen,stats,kind,layoutKnown,preload,failure,sendFailures,drawFailures BENCH(,gpuClock)]=*play;
+    auto& [queue,target,color,screen,stats,kind,layoutKnown,preload,failure,sendFailures,drawFailures BENCH(,gpuClock)]=*play;
     if(!src->texture())return false;
     UINT w=src->w(),h=src->h();
     ComPtr<ID3D11Device> device;
     src->texture()->GetDevice(&device);
-    ComPtr<ID3D11ShaderResourceView> original;
     D3D11_TEXTURE2D_DESC d{};
     src->texture()->GetDesc(&d);
-    if(d.SampleDesc.Count!=1 || d.ArraySize!=1 || d.Width!=w || d.Height!=h ||
-       FAILED(device->CreateShaderResourceView(src->texture(),nullptr,&original)))return false;
+    if(d.SampleDesc.Count!=1 || d.ArraySize!=1 || d.Width!=w || d.Height!=h)return false;
+    const auto original=target.get(device.Get(),src->texture());
+    if(!original)return false;
     const bool fits=fitted();
     if(!queue.init(device.Get(),w,h,fits?seen.layout.box:Rect{}))return false;
     auto frame=queue.claim();
@@ -178,7 +179,7 @@ bool send(void* out,Target* src) {
         if(!buffer->texture()){color.reset();BENCH(if(gpuClock)gpuClock->end();)*frame={};return false;}
     }
     const auto shader=&(*static_cast<ColorService**>(out))->shader();
-    convertColor(shader,color->memory,original.Get(),0);
+    convertColor(shader,color->memory,original,0);
     const bool pushed=queue.push(frame,out,(*color)->texture());
     BENCH(if(gpuClock)gpuClock->end();)
     if(!pushed)return false;
@@ -267,7 +268,7 @@ uintptr_t displayFrame(Panel* target,Shown* image) {
     )
     {
         std::lock_guard lock(gate);
-        auto& [queue,color,screen,stats,kind,layoutKnown,preload,failure,sendFailures,drawFailures BENCH(,gpuClock)]=*play;
+        auto& [queue,hostTarget,color,screen,stats,kind,layoutKnown,preload,failure,sendFailures,drawFailures BENCH(,gpuClock)]=*play;
         seen={target,kind,layout(target)};
         const bool ready=seen.valid=seen.layout.valid();
         layoutKnown=true;

@@ -1,6 +1,7 @@
 #include "pictures.h"
 #include "shaders.h"
 #include "textures.h"
+#include "lookup.h"
 #include "visibility.h"
 #include "host.h"
 #include "playback.h"
@@ -11,9 +12,9 @@
 #include <wrl/client.h>
 #include <array>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 using gpu::FigureBuffer;
 namespace {
 // The pixel check fills what a partial copy leaves out, so that a read from there shows.
@@ -248,8 +249,8 @@ namespace shaders {
 std::atomic<bool> tradeSources{true};
 struct ScriptDraw { bool replaces; const void* shader; FigureBuffer* target; FigureBuffer* source; };
 thread_local ScriptDraw scriptDraw{};
-std::mutex shaderLock;
-std::unordered_map<const void*,bool> fullShaders; // by the host's shader object, set again whenever it is loaded
+std::shared_mutex shaderLock; // faster than std::mutex
+preview::ByAddress<const void*,bool> fullShaders; // by the host's shader object, set again whenever it is loaded
 void loadShader(void* shader,const void* code,size_t size){
     original::loadShader(shader,code,size);
     std::lock_guard hold(shaderLock);
@@ -303,8 +304,8 @@ namespace movies {
 std::atomic<bool> readAhead{true};
 struct Cache { BYTE unknown[0x30]; UINT limit; }; // in MiB
 struct {
-    std::mutex lock;
-    std::unordered_map<Movie*,int> shown; // the frame each movie was last asked for
+    std::shared_mutex lock;
+    preview::ByAddress<Movie*,int> shown; // the frame each movie was last asked for
     uint64_t rendering=0,bytes=0;        // the frame being rendered and what its movies take at most
 } asked;
 uint64_t preloadMovie(Movie* movie,Context* context,uint64_t c,uint64_t d){
@@ -391,8 +392,9 @@ namespace blocks {
 std::atomic<bool> reuseBlocks{true};
 struct Blocks {
     static constexpr size_t least=1<<20,most=128<<20;
-    std::mutex lock;
-    std::unordered_map<void*,size_t> sizes;     // every live big block
+    std::shared_mutex lock;
+    preview::ByAddress<void*,size_t> sizes;     // every live big block
+    preview::Hint big;                          // which are the same
     std::vector<std::pair<size_t,void*>> spare; // oldest first
     size_t held=0;
     void clear(size_t limit=0){
@@ -406,15 +408,16 @@ void* alignedAlloc(size_t size,size_t align){
     const auto found=std::find_if(spares.spare.begin(),spares.spare.end(),[&](auto& b){return b.first==size;});
     if(found!=spares.spare.end()){p=found->second;spares.held-=size;spares.spare.erase(found);}
     else{hold.unlock();p=original::alignedAlloc(size,align);hold.lock();}
-    if(p)spares.sizes[p]=size;
+    if(p){spares.sizes[p]=size;spares.big.add(p);}
     return p;
 }
 void alignedFree(void* p){
-    if(p){
+    if(p && spares.big.may(p)){
         std::lock_guard hold(spares.lock);
         if(const auto found=spares.sizes.find(p);found!=spares.sizes.end()){
             const auto size=found->second;
             spares.sizes.erase(found);
+            spares.big.remove(p);
             if(watching && reuseBlocks && size<=spares.most){
                 spares.spare.push_back({size,p});spares.held+=size;
                 spares.clear(spares.most);
@@ -433,13 +436,16 @@ namespace stills {
 // again each time it is used. Count every file once per frame. The host starts a frame at zero.
 std::atomic<bool> countOnce{true};
 void loadStill(Stills* cache,void* out,const std::wstring* path,double d){
-    static std::unordered_set<std::wstring> seen; // only the render thread loads stills
+    // Only the render thread loads stills. By the hash of the path, the frame in which it was loaded last.
+    static std::unordered_map<uint64_t,uint64_t,decltype([](uint64_t hash){return size_t(hash>>32);})> seen;
+    static uint64_t frame=1; // a path that is new comes with 0
     const auto before=cache->used();
     original::loadStill(cache,out,path,d);
     if(!countOnce)return;
-    if(!before)seen.clear();
+    if(!before)frame++;
     if(cache->used()<=before)return;
-    if(!seen.insert(*path).second)cache->used()=before;
+    if(seen.size()>=4096)seen.clear();
+    if(std::exchange(seen[preview::hashOf(*path)],frame)==frame)cache->used()=before;
 }
 Setting settings[]{{IDC_STILLS,L"CountStills",{{"stills",&countOnce}},[]{return added;}}};
 const Feature feature{.add=add,.settings=settings};

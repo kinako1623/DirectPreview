@@ -1,308 +1,275 @@
 #pragma once
-#include <d2d1.h>
-#include <d3d11_1.h>
-#include <dxgi1_4.h>
+#include <d3d11.h>
 #include <wrl/client.h>
+#include <algorithm>
 #include <cmath>
-#include <vector>
+#include "curves.h"
+#include "host_state.h"
 #include "textures.h"
-#include "paint.h"
-#include "paintBands.h"
+#include "fullEdge.h"
+#include "fullArea.h"
+#include "emptyEdge.h"
+#include "emptyArea.h"
+#include "curveBand.h"
+#include "cornerBand.h"
+#include "bandArea.h"
+#include "figureAll.h"
+#include "allArea.h"
 
 namespace preview {
-struct ShapeData {
-    float color[4];
-    UINT width,height,count,pad;
-    struct Edge { float x,y,endY,dxdy; } edges[256];
-};
-static_assert(sizeof(ShapeData)==4128);
-
-struct Outline final : ID2D1SimplifiedGeometrySink {
-    ShapeData data;
-    D2D1_POINT_2F start{},last{};
-    bool started=false,valid=true;
-    Outline(UINT w,UINT h,const float* color){
-        memcpy(data.color,color,sizeof data.color);
-        data.width=w;data.height=h;data.count=data.pad=0;
-    }
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id,void** out) override {
-        if(!out)return E_POINTER;
-        *out=nullptr;
-        if(id!=__uuidof(IUnknown) && id!=__uuidof(ID2D1SimplifiedGeometrySink))return E_NOINTERFACE;
-        *out=static_cast<ID2D1SimplifiedGeometrySink*>(this);return S_OK;
-    }
-    ULONG STDMETHODCALLTYPE AddRef() override {return 2;}
-    ULONG STDMETHODCALLTYPE Release() override {return 1;}
-    void STDMETHODCALLTYPE SetFillMode(D2D1_FILL_MODE) override {}
-    void STDMETHODCALLTYPE SetSegmentFlags(D2D1_PATH_SEGMENT) override {}
-    void STDMETHODCALLTYPE BeginFigure(D2D1_POINT_2F p,D2D1_FIGURE_BEGIN begin) override {
-        if(started || begin!=D2D1_FIGURE_BEGIN_FILLED)valid=false;
-        started=true;last=start=p;
-    }
-    void STDMETHODCALLTYPE AddLines(const D2D1_POINT_2F* points,UINT n) override {
-        for(UINT i=0;i<n && valid;i++){
-            const auto p=points[i];
-            if(last.y!=p.y){
-                const float slope=(p.x-last.x)/(p.y-last.y);
-                if(data.count==256 || !std::isfinite(slope)){valid=false;return;}
-                data.edges[data.count++]={last.x,last.y,p.y,slope};
+// The corners of a line that cannot follow its curves: straight pieces between two sides with mitered corners.
+struct Corners {
+    static constexpr UINT most=256;
+    D2D1_POINT_2F points[most+1],one[most+1],two[most+1]; // the first one comes again at the end
+    UINT count=0;
+    // False if there are too many points, where a side folds back on itself, or where Direct2D
+    // would cut the corner off.
+    bool find(const Curve* curves,size_t n,float half){
+        // Where curves meet, a corner goes by their own directions and not by those of the straight pieces. 0,0 elsewhere.
+        D2D1_POINT_2F along[most],before[most+1],after[most+1];
+        const auto way=[](D2D1_POINT_2F a,D2D1_POINT_2F b){
+            const float x=b.x-a.x,y=b.y-a.y,l=x*x+y*y;
+            const float k=l>0?1/std::sqrt(l):0;
+            return D2D1_POINT_2F{x*k,y*k};
+        };
+        const auto put=[&](D2D1_POINT_2F p){points[count]=p;before[count]=after[count]={};count++;};
+        count=0;
+        put(curves->points[0]);
+        for(size_t i=0;i<n;i++){
+            const auto p=curves[i].points;
+            const float parts=std::sqrt(std::sqrt(2304*bendSquared(p))); // the piece at a corner reaches out further than its curve, so half as long
+            if(!(parts<most))return false;
+            const int cuts=std::max(1,int(std::ceil(parts)));
+            D2D1_POINT_2F to[most+cutRoom];
+            if(cuts==1)to[0]=p[3];
+            else cut(p,cuts,to);
+            const UINT start=count-1;
+            for(int j=0;j<cuts;j++)if(!same(to[j],points[count-1])){
+                if(count>most)return false;
+                put(to[j]);
             }
-            last=p;
+            if(count-1==start)continue;
+            after[start]=way(p[0],p[1]);
+            before[count-1]=way(p[2],p[3]);
         }
-    }
-    void STDMETHODCALLTYPE AddBeziers(const D2D1_BEZIER_SEGMENT*,UINT) override {valid=false;}
-    void STDMETHODCALLTYPE EndFigure(D2D1_FIGURE_END) override {AddLines(&start,1);}
-    HRESULT STDMETHODCALLTYPE Close() override {return valid && data.count>=2?S_OK:E_FAIL;}
-};
-
-// The middle line of a stroke with mitered corners. Its two sides, one of them backwards, enclose the stroke's area.
-struct Stroke final : ID2D1SimplifiedGeometrySink {
-    static constexpr size_t most=128; // each side takes as many of the edges of an Outline
-    std::vector<D2D1_POINT_2F> points;
-    bool started=false,valid=true;
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID,void** out) override {if(out)*out=nullptr;return E_NOINTERFACE;}
-    ULONG STDMETHODCALLTYPE AddRef() override {return 2;}
-    ULONG STDMETHODCALLTYPE Release() override {return 1;}
-    void STDMETHODCALLTYPE SetFillMode(D2D1_FILL_MODE) override {}
-    void STDMETHODCALLTYPE SetSegmentFlags(D2D1_PATH_SEGMENT) override {}
-    void STDMETHODCALLTYPE BeginFigure(D2D1_POINT_2F p,D2D1_FIGURE_BEGIN) override {valid=valid && !started;started=true;points.assign(1,p);}
-    void STDMETHODCALLTYPE AddLines(const D2D1_POINT_2F* p,UINT n) override {
-        for(UINT i=0;i<n;i++)if(std::hypot(p[i].x-points.back().x,p[i].y-points.back().y)>1e-3f)points.push_back(p[i]);
-    }
-    void STDMETHODCALLTYPE AddBeziers(const D2D1_BEZIER_SEGMENT*,UINT) override {valid=false;}
-    void STDMETHODCALLTYPE EndFigure(D2D1_FIGURE_END end) override {
-        valid=valid && end==D2D1_FIGURE_END_CLOSED;
-        while(points.size()>1 && std::hypot(points.front().x-points.back().x,points.front().y-points.back().y)<=1e-3f)points.pop_back();
-    }
-    HRESULT STDMETHODCALLTYPE Close() override {return S_OK;}
-    // Takes the points of a path. A circle over 285 pixels has too many of them within 1/16 of a pixel. Direct2D allows
-    // itself 1/4, so go up to that. Not over 512x512: at 680 the GPU needs three times as long as with Direct2D.
-    bool trace(ID2D1Geometry* path,UINT w,UINT h){
-        for(float off=.0625f;;off*=2){
-            points.clear();
-            started=false;valid=true;
-            if(FAILED(path->Simplify(D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES,nullptr,off,this)))return false;
-            if(points.size()<=most || off>=.25f || w*h>1u<<18)return true;
-        }
-    }
-    // False where a side folds back on itself, or where Direct2D would cut the corner off.
-    bool sides(float half,Outline& out){
-        const size_t n=points.size();
-        if(!valid || n<3 || n>most || !(half>0))return false;
-        std::vector<D2D1_POINT_2F> along(n),side[2];
-        for(size_t i=0;i<n;i++){
-            const float x=points[(i+1)%n].x-points[i].x,y=points[(i+1)%n].y-points[i].y,l=std::hypot(x,y);
-            along[i]={x/l,y/l};
-        }
-        for(auto& s:side)s.resize(n);
-        for(size_t i=0;i<n;i++){
-            const auto a=along[(i+n-1)%n],b=along[i];
+        if(count<4 || !same(points[0],points[count-1]))return false;
+        before[0]=before[--count];
+        points[count]=points[0];
+        for(UINT i=0;i<count;i++)along[i]=way(points[i],points[i+1]);
+        const auto either=[](D2D1_POINT_2F a,D2D1_POINT_2F b){return a.x!=0 || a.y!=0?a:b;};
+        for(UINT i=0;i<count;i++){
+            const auto a=either(before[i],along[(i?i:count)-1]),b=either(after[i],along[i]);
             const float k=1+a.x*b.x+a.y*b.y; // 2/k is the square of the miter's length
             if(k<0.02f)return false;
-            const float x=-(a.y+b.y)*half/k,y=(a.x+b.x)*half/k;
-            side[0][i]={points[i].x+x,points[i].y+y};
-            side[1][n-1-i]={points[i].x-x,points[i].y-y};
+            const float f=half/k,x=-(a.y+b.y)*f,y=(a.x+b.x)*f;
+            one[i]={points[i].x+x,points[i].y+y};
+            two[i]={points[i].x-x,points[i].y-y};
         }
-        for(size_t i=0;i<n;i++){
-            const auto& p=side[0][i];const auto& q=side[0][(i+1)%n];
-            const auto& r=side[1][n-1-i];const auto& s=side[1][n-1-(i+1)%n];
-            if((q.x-p.x)*along[i].x+(q.y-p.y)*along[i].y<=0 || (s.x-r.x)*along[i].x+(s.y-r.y)*along[i].y<=0)return false;
-        }
-        for(auto& s:side){
-            out.started=false;
-            out.BeginFigure(s[0],D2D1_FIGURE_BEGIN_FILLED);
-            out.AddLines(s.data()+1,UINT(n-1));
-            out.EndFigure(D2D1_FIGURE_END_CLOSED);
-        }
-        return SUCCEEDED(out.Close());
-    }
-};
-
-// Every call overwrites the entire output rectangle. No pixels are reused.
-struct FigurePainter {
-    static constexpr UINT side=1024;
-    // The band shader reads 128 masks, and 128 limits in tiles of 8 pixels with 8 bits each, up to one past the end.
-    static_assert((side-1)>>3<128 && side/8+1<256);
-    Microsoft::WRL::ComPtr<ID3D11Device> device;
-    Microsoft::WRL::ComPtr<ID3D11DeviceContext1> immediate;
-    Microsoft::WRL::ComPtr<ID3D11Buffer> params;
-    Microsoft::WRL::ComPtr<ID3D11Texture2D> target;
-    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> view;
-    Microsoft::WRL::ComPtr<ID3D11ComputeShader> shader,bandShader;
-    UINT capacity{};
-    static constexpr UINT streamBytes=65536;
-    bool streaming{};
-    UINT nextOffset{};
-    Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter;
-    UINT budgetSamples{};
-    bool highMemory{};
-    // Newly eligible large textures can exhaust the host's pool when their
-    // dimensions keep changing. Revert to its old path for this playback.
-    bool largeTextureAllowed(){
-        if(!highMemory && adapter && (budgetSamples++&127)==0){
-            DXGI_QUERY_VIDEO_MEMORY_INFO info{};
-            if(SUCCEEDED(adapter->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&info)) && info.Budget)
-                highMemory=info.CurrentUsage>=info.Budget*3/4;
-        }
-        return !highMemory;
-    }
-    bool init(ID3D11Device* dev, UINT extent){
-        if(device.Get()!=dev){
-            *this={};
-            D3D11_BUFFER_DESC cb{sizeof(ShapeData)+128*2*sizeof(UINT),D3D11_USAGE_DYNAMIC,D3D11_BIND_CONSTANT_BUFFER,D3D11_CPU_ACCESS_WRITE};
-            D3D11_FEATURE_DATA_D3D11_OPTIONS opts{};
-            streaming=SUCCEEDED(dev->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS,&opts,sizeof opts)) &&
-                opts.ConstantBufferOffsetting && opts.MapNoOverwriteOnDynamicConstantBuffer;
-            if(streaming)cb.ByteWidth=streamBytes;
-            Microsoft::WRL::ComPtr<ID3D11DeviceContext> dc;
-            dev->GetImmediateContext(&dc);
-            if(FAILED(dc.As(&immediate)) ||
-               FAILED(dev->CreateComputeShader(paintCode,sizeof paintCode,nullptr,&shader)) ||
-               FAILED(dev->CreateComputeShader(bandCode,sizeof bandCode,nullptr,&bandShader)) ||
-               FAILED(dev->CreateBuffer(&cb,nullptr,&params)))return false;
-            device=dev;
-            Microsoft::WRL::ComPtr<IDXGIDevice> dxgi;
-            Microsoft::WRL::ComPtr<IDXGIAdapter> gpu;
-            if(SUCCEEDED(dev->QueryInterface(IID_PPV_ARGS(&dxgi))) && SUCCEEDED(dxgi->GetAdapter(&gpu)))gpu.As(&adapter);
-        }
-        if(extent<=capacity)return true;
-        UINT size=128;
-        while(size<extent)size*=2;
-        D3D11_TEXTURE2D_DESC tex{size,size,1,1,DXGI_FORMAT_R16G16B16A16_FLOAT,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_UNORDERED_ACCESS};
-        Microsoft::WRL::ComPtr<ID3D11Texture2D> next;
-        Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> nextView;
-        if(FAILED(dev->CreateTexture2D(&tex,nullptr,&next)) ||
-           FAILED(dev->CreateUnorderedAccessView(next.Get(),nullptr,&nextView)))return false;
-        target=std::move(next);view=std::move(nextView);capacity=size;
+        one[count]=one[0];two[count]=two[0];
+        // Where a side goes back, its pieces lie on each other, and what they cover is added up.
+        for(UINT i=0;i<count;i++)for(const auto side:{one,two})
+            if((side[i+1].x-side[i].x)*along[i].x+(side[i+1].y-side[i].y)*along[i].y<-1e-3f)return false;
         return true;
     }
-    template<class Allocate>
-    bool paint(ID3D11DeviceContext* context,const ShapeData& data,Allocate allocate){
-        if(!data.width || !data.height || data.width>side || data.height>side || data.count<2 || data.count>256)return false;
-        const bool useBands=data.count>24;
-        const UINT shift=data.height<=256?1:data.height<=512?2:3;
-        const UINT bands=useBands?((data.height-1)>>shift)+1:0;
-        UINT masks[256];
-        bool tiles=useBands && data.width>=160;
-        struct Sides { float lo[2],hi[2]; } extents[128];
-        if(tiles)for(UINT i=0;i<bands;++i)extents[i]={{1024,1024},{0,0}};
-        const auto& finalEdge=data.edges[data.count-1];
-        bool sign=finalEdge.y<finalEdge.endY;
-        UINT turns=0;
-        float ymin=float(data.height),ymax=0;
-        UINT visits=data.count*data.height;
-        if(useBands){
-            // One mask per 2, 4 or 8 rows, with up to 32 consecutive blocks of edges.
-            visits=0;
-            memset(masks,0,bands*sizeof(UINT));
-            const UINT step=(data.count+31)/32;
-            UINT bit=1;
-            for(UINT i=0;i<data.count;i+=step,bit<<=1){
-                float lo=float(data.height),hi=0;
-                const UINT stop=std::min(i+step,data.count);
-                float left=float(data.width),right=0;
-                bool reverse=false;
-                for(UINT j=i;j<stop;++j){
-                    const auto& e=data.edges[j];
-                    lo=std::min(lo,std::min(e.y,e.endY));
-                    hi=std::max(hi,std::max(e.y,e.endY));
-                    if(tiles){
-                        const float x1=e.x+(e.endY-e.y)*e.dxdy;
-                        left=std::min(left,std::min(e.x,x1));
-                        right=std::max(right,std::max(e.x,x1));
-                        const bool up=e.y<e.endY;
-                        if(up!=sign){++turns;reverse|=i!=j;sign=up;}
-                    }
-                }
-                const UINT begin=UINT(std::max(lo,0.f))>>shift;
-                const UINT end=std::min((UINT(std::min(hi,float(data.height)))>>shift)+1,bands);
-                for(UINT b=begin;b<end;++b)masks[b]|=bit;
-                if(tiles){
-                    ymin=std::min(ymin,lo);
-                    ymax=std::max(ymax,hi);
-                    if(turns>2 || !(left>=-1024 && right<=2048))tiles=false;
-                    for(UINT b=begin;b<end;++b){
-                        auto& r=extents[b];
-                        if(reverse)r={{0,0},{1024,1024}};
-                        else{
-                            r.lo[sign]=std::min(r.lo[sign],left);
-                            r.hi[sign]=std::max(r.hi[sign],right);
-                        }
-                    }
-                }
-                // The shader visits each edge in this block for just these rows.
-                visits+=(stop-i)*(std::min(end<<shift,data.height)-(begin<<shift));
+private:
+    static bool same(D2D1_POINT_2F a,D2D1_POINT_2F b){return std::abs(a.x-b.x)+std::abs(a.y-b.y)<=1e-3f;}
+};
+
+// Draws one closed figure or a line along it over the whole of a texture. Only the pixels near the outline take work: a line
+// is drawn over an empty texture, and from a texture full of the color goes what is outside. There the rounding to 16 bits
+// can leave up to .0006 of it.
+struct FigurePainter {
+    template<class T>using Ptr=Microsoft::WRL::ComPtr<T>;
+    // What the shaders know of a figure, before its curves. See figures.hlsl.
+    struct Head { float how[4],color[4]; UINT quads; float scale[2],ground; };
+    static constexpr UINT few=2048,most=65536; // bytes of constants, for nearly every figure and for the largest
+
+    Ptr<ID3D11Device> device;
+    ID3D11DeviceContext* context{};
+    // The ways to draw, by the numbers of their shaders: into a full or an empty texture, a line along curves or with corners.
+    enum Way { full,empty,curved,cornered };
+    Ptr<ID3D11VertexShader> vs[4],allVs;
+    Ptr<ID3D11PixelShader> ps[4],allPs;
+    Ptr<ID3D11BlendState> add;
+    Ptr<ID3D11RasterizerState> raster;
+    Ptr<ID3D11Buffer> constants[2];
+    Row<Curve> pieces;
+
+    bool init(ID3D11DeviceContext* dc){
+        if(dc==context)return true;
+        *this={};
+        Ptr<ID3D11Device> dev;
+        dc->GetDevice(&dev);
+        D3D11_BLEND_DESC b{};
+        b.RenderTarget[0]={TRUE,D3D11_BLEND_ONE,D3D11_BLEND_ONE,D3D11_BLEND_OP_ADD,D3D11_BLEND_ONE,D3D11_BLEND_ONE,D3D11_BLEND_OP_ADD,D3D11_COLOR_WRITE_ENABLE_ALL};
+        D3D11_RASTERIZER_DESC r{D3D11_FILL_SOLID,D3D11_CULL_NONE};
+        r.DepthClipEnable=TRUE;
+        D3D11_BUFFER_DESC buffer{few,D3D11_USAGE_DYNAMIC,D3D11_BIND_CONSTANT_BUFFER,D3D11_CPU_ACCESS_WRITE},larger=buffer;
+        larger.ByteWidth=most;
+        if(FAILED(dev->CreateVertexShader(fullEdgeCode,sizeof fullEdgeCode,nullptr,&vs[full])) ||
+           FAILED(dev->CreatePixelShader(fullAreaCode,sizeof fullAreaCode,nullptr,&ps[full])) ||
+           FAILED(dev->CreateVertexShader(emptyEdgeCode,sizeof emptyEdgeCode,nullptr,&vs[empty])) ||
+           FAILED(dev->CreatePixelShader(emptyAreaCode,sizeof emptyAreaCode,nullptr,&ps[empty])) ||
+           FAILED(dev->CreateVertexShader(curveBandCode,sizeof curveBandCode,nullptr,&vs[curved])) ||
+           FAILED(dev->CreateVertexShader(cornerBandCode,sizeof cornerBandCode,nullptr,&vs[cornered])) ||
+           FAILED(dev->CreatePixelShader(bandAreaCode,sizeof bandAreaCode,nullptr,&ps[curved])) ||
+           FAILED(dev->CreateVertexShader(figureAllCode,sizeof figureAllCode,nullptr,&allVs)) ||
+           FAILED(dev->CreatePixelShader(allAreaCode,sizeof allAreaCode,nullptr,&allPs)) ||
+           FAILED(dev->CreateBlendState(&b,&add)) || FAILED(dev->CreateRasterizerState(&r,&raster)) ||
+           FAILED(dev->CreateBuffer(&buffer,nullptr,&constants[0])) || FAILED(dev->CreateBuffer(&larger,nullptr,&constants[1])))return false;
+        ps[cornered]=ps[curved];
+        device=dev;context=dc; // which lasts as long as the device
+        return true;
+    }
+    // half: how far a line reaches to each side of the outline, or 0 to fill the figure. The curves go round once. False means
+    // the caller has to draw it. Then it was not asked for a texture, or gave none, or one that cannot be drawn to.
+    template<class Allocate>bool paint(ID3D11DeviceContext* dc,const Curve* curves,size_t n,float half,UINT w,UINT h,const float* color,Allocate allocate){
+        if(!n || n>1024 || !init(dc))return false;
+        const float alpha=color[3],none[4]{};
+        Head head{{0,0,float(w),float(h)},{color[0]*alpha,color[1]*alpha,color[2]*alpha,alpha},0,{2.f/w,-2.f/h}};
+        pieces.clear();
+        Way way=curved;
+        float bent=0; // the most that a piece bends, squared
+        if(half>0){
+            if(smooth(curves,n,half)){
+                head.how[0]=half;
+                for(size_t i=0;i<n;i++)bent=std::max(bent,4*bendSquared(curves[i].points)); // the outer side bends up to twice as far
+                memcpy(pieces.add(n),curves,n*sizeof(Curve));
+            }
+            else{
+                Corners c;
+                if(!c.find(curves,n,half))return false;
+                way=cornered;
+                const auto to=pieces.add(c.count);
+                for(UINT i=0;i<c.count;i++)to[i]={{c.one[i],c.one[i+1],c.two[i+1],c.two[i]}};
             }
         }
-        constexpr UINT budget=16u*1024*1024;
-        if(visits*data.width>budget)return false;
-        Microsoft::WRL::ComPtr<ID3D11Device> owner;
-        context->GetDevice(&owner);
-        if(!init(owner.Get(),std::max(data.width,data.height)) || context->GetType()!=D3D11_DEVICE_CONTEXT_IMMEDIATE)return false;
-        if(data.count*data.width*data.height>budget && !largeTextureAllowed())return false;
-        const UINT bytes=UINT(offsetof(ShapeData,edges)+data.count*sizeof(ShapeData::Edge));
-        tiles=tiles && turns==2;
-        if(tiles){
-            for(UINT b=0;b<bands;++b){
-                auto& s=extents[b];
-                UINT packed=0;
-                if(b && (b<<shift)>=ymin && ((b+1)<<shift)<=ymax && s.lo[0]<=s.hi[0] && s.lo[1]<=s.hi[1]){
-                    UINT dir=s.lo[0]<s.lo[1]?0:1;
-                    auto low=[](float x){return UINT(std::clamp(x-1.f,0.f,1024.f))/8;};
-                    auto high=[](float x){return UINT(std::clamp(x+1.f,0.f,1024.f))/8+1;};
-                    packed=low(s.lo[dir])|(high(s.hi[dir])<<8)|(low(s.lo[1-dir])<<16)|
-                        (high(std::max(s.hi[0],s.hi[1]))<<24);
-                }
-                masks[bands+b]=packed;
-            }
-        }
-        const UINT entries=tiles?2*bands:bands;
-        const UINT aligned=(bytes+entries*4+255)&~255u;
-        const UINT offset=streaming && nextOffset+aligned<=streamBytes ? nextOffset : 0;
+        else way=fill(curves,n,float(w),float(h),head.how,bent)?full:empty;
+        // How many straight edges stay within 1/16 pixel of a curve. The shader works out how many of them each one takes.
+        const float edges=std::sqrt(std::sqrt(144*bent));
+        if(!(edges<255))return false;
+        head.quads=edges<.99f?1:UINT(edges+1.01f);
+        head.ground=way==full;
+        const size_t bytes=pieces.size()*sizeof(Curve);
+        const auto feed=constants[sizeof head+bytes>few].Get();
         D3D11_MAPPED_SUBRESOURCE m{};
-        if(FAILED(context->Map(params.Get(),0,offset?D3D11_MAP_WRITE_NO_OVERWRITE:D3D11_MAP_WRITE_DISCARD,0,&m)))return false;
-        auto dst=static_cast<BYTE*>(m.pData)+offset;
-        memcpy(dst,&data,bytes);
-        const UINT tileOffset=tiles?bands:0;
-        memcpy(dst+offsetof(ShapeData,pad),&tileOffset,sizeof tileOffset);
-        if(useBands)memcpy(dst+bytes,masks,entries*sizeof(UINT));
-        context->Unmap(params.Get(),0);
-        nextOffset=offset+aligned;
-        ID3D11Texture2D* output=allocate();
-        Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> outputView;
-        if(output)views.get(output,outputView.GetAddressOf(),[&](auto out){owner->CreateUnorderedAccessView(output,nullptr,out);});
-        ID3D11UnorderedAccessView* destination=outputView?outputView.Get():view.Get();
-        Microsoft::WRL::ComPtr<ID3D11ComputeShader> oldShader;
-        Microsoft::WRL::ComPtr<ID3D11Buffer> oldBuffer;
-        Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> oldView;
-        ID3D11ClassInstance* classes[D3D11_SHADER_MAX_INTERFACES];
-        UINT n=D3D11_SHADER_MAX_INTERFACES,first=0,count=0;
-        context->CSGetShader(&oldShader,classes,&n);
-        immediate->CSGetConstantBuffers1(0,1,&oldBuffer,&first,&count);
-        context->CSGetUnorderedAccessViews(0,1,&oldView);
-        context->CSSetShader(useBands?bandShader.Get():shader.Get(),nullptr,0);
-        if(streaming){
-            const UINT from=offset/16,length=aligned/16;
-            immediate->CSSetConstantBuffers1(0,1,params.GetAddressOf(),&from,&length);
-        }else context->CSSetConstantBuffers(0,1,params.GetAddressOf());
-        context->CSSetUnorderedAccessViews(0,1,&destination,nullptr);
-        if(useBands)context->Dispatch((data.width+31)/32,(data.height+1)/2,1);
-        else context->Dispatch((data.width+7)/8,(data.height+7)/8,1);
-        context->CSSetUnorderedAccessViews(0,1,oldView.GetAddressOf(),nullptr);
-        if(oldBuffer)immediate->CSSetConstantBuffers1(0,1,oldBuffer.GetAddressOf(),&first,&count);
-        else context->CSSetConstantBuffers(0,1,oldBuffer.GetAddressOf());
-        context->CSSetShader(oldShader.Get(),n?classes:nullptr,n);
-        for(UINT i=0;i<n;++i)if(classes[i])classes[i]->Release();
-        if(output && !outputView){
-            D3D11_BOX box{0,0,0,data.width,data.height,1};
-            context->CopySubresourceRegion(output,0,0,0,0,target.Get(),0,&box);
+        if(FAILED(dc->Map(feed,0,D3D11_MAP_WRITE_DISCARD,0,&m)))return false;
+        memcpy(m.pData,&head,sizeof head);
+        memcpy(static_cast<BYTE*>(m.pData)+sizeof head,pieces.data(),bytes);
+        dc->Unmap(feed,0);
+        ID3D11Texture2D* const texture=allocate();
+        Ptr<ID3D11RenderTargetView> target;
+        if(texture)views.get(texture,target.GetAddressOf(),[&](auto out){device->CreateRenderTargetView(texture,nullptr,out);});
+        if(!target)return false;
+        const HostState host(dc,false);
+        const D3D11_VIEWPORT all{0,0,float(w),float(h),0,1};
+        const bool little=size_t(w)*h<=smallest;
+        if(!little)dc->ClearRenderTargetView(target.Get(),way==full?head.color:none);
+        dc->OMSetRenderTargets(1,target.GetAddressOf(),nullptr);
+        dc->RSSetState(raster.Get());
+        dc->RSSetViewports(1,&all);
+        dc->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+        dc->VSSetConstantBuffers(13,1,&feed);
+        if(little){
+            // To draw on what was just cleared, the GPU waits longer than it takes to fill a small texture.
+            dc->OMSetBlendState(nullptr,nullptr,~0u);
+            dc->VSSetShader(allVs.Get(),nullptr,0);
+            dc->PSSetShader(allPs.Get(),nullptr,0);
+            dc->Draw(3,0);
         }
+        dc->OMSetBlendState(add.Get(),nullptr,~0u);
+        dc->VSSetShader(vs[way].Get(),nullptr,0);
+        dc->PSSetShader(ps[way].Get(),nullptr,0);
+        dc->DrawInstanced(4,head.quads*UINT(pieces.size()),0,0);
+        return true;
+    }
+    static constexpr size_t smallest=128*128; // pixels
+    // Whether the shader can put both sides of a line along the curves: no corners, and no bend that is tighter than the line.
+    static bool smooth(const Curve* curves,size_t n,float half){
+        const auto way=[](D2D1_POINT_2F a,D2D1_POINT_2F b){return D2D1_POINT_2F{b.x-a.x,b.y-a.y};};
+        const auto cross=[](D2D1_POINT_2F a,D2D1_POINT_2F b){return a.x*b.y-a.y*b.x;};
+        const auto dot=[](D2D1_POINT_2F a,D2D1_POINT_2F b){return a.x*b.x+a.y*b.y;};
+        const auto between=[](D2D1_POINT_2F a,D2D1_POINT_2F b,float t){return D2D1_POINT_2F{a.x+(b.x-a.x)*t,a.y+(b.y-a.y)*t};};
+        auto before=way(curves[n-1].points[2],curves[n-1].points[3]);
+        for(size_t i=0;i<n;i++){
+            const auto p=curves[i].points;
+            const auto a=way(p[0],p[1]),b=way(p[1],p[2]),c=way(p[2],p[3]);
+            const float turn=cross(before,a),along=dot(before,a);
+            if(!(along>0 && std::abs(turn)<=1e-3f*along))return false;
+            // An arc bends most at its ends and its middle if it is one of an oval, and near .2 and .8 if it is one of a circle.
+            bool close=false;
+            for(const float t:{0.f,.5f,1.f,.2f,.8f}){
+                if(t==.2f && !close)break; // the difference is under a hundredth
+                const auto ab=between(a,b,t),bc=between(b,c,t),first=between(ab,bc,t);
+                const float l=dot(first,first),bends=cross(first,way(ab,bc))*half*2/3; // over |first|^3 it is the curvature times half
+                if(!(bends*bends<=l*l*l))return false;
+                close|=bends*bends>.9f*l*l*l;
+            }
+            before=c;
+        }
+        return true;
+    }
+private:
+    // True if the figure has just a left and a right side, and the pieces are about what is outside of it.
+    bool fill(const Curve* curves,size_t n,float w,float h,float* how,float& bent){
+        // Cut where a curve turns up or down, so that each piece belongs to one side.
+        Curve all[64];
+        size_t count=0;
+        float area=0,top=curves->points[0].y,bottom=top,left=curves->points[0].x,right=left;
+        int turns=0,first=0,last=0;
+        const auto take=[&](const Curve& c){
+            const auto p=c.points;
+            if(count<std::size(all))all[count]=c;
+            count++;
+            for(int k=0;k<3;k++)area+=p[k].x*p[k+1].y-p[k+1].x*p[k].y;
+            top=std::min(top,p[3].y);bottom=std::max(bottom,p[3].y);
+            for(int k=1;k<4;k++){left=std::min(left,p[k].x);right=std::max(right,p[k].x);}
+            bent=std::max(bent,bendSquared(p));
+            const int way=p[3].y>p[0].y?1:p[3].y<p[0].y?-1:0;
+            if(!way)return;
+            if(!first)first=way;
+            else turns+=way!=last;
+            last=way;
+        };
+        for(size_t i=0;i<n;i++){
+            auto c=curves[i];
+            for(int k=0;k<3;k++){
+                const auto p=c.points;
+                const float a=p[1].y-p[0].y,b=p[2].y-p[1].y,d=p[3].y-p[2].y;
+                if((a>=0 && b>=0 && d>=0) || (a<=0 && b<=0 && d<=0) || k==2)break;
+                // The first of the turns, which are where a(1-t)^2+2bt(1-t)+dt^2 is 0.
+                const float s=a-2*b+d,q=b*b-a*d;
+                if(q<=0)break;
+                const float root=std::sqrt(q),e=a-b+(a<b?-root:root); // both roots are e/s and a/e
+                float t=2;
+                for(const float r:{e/s,a/e})if(r>1e-4f && r<.9999f)t=std::min(t,r);
+                if(t>1)break;
+                const auto between=[&](D2D1_POINT_2F x,D2D1_POINT_2F y){return D2D1_POINT_2F{x.x+(y.x-x.x)*t,x.y+(y.y-x.y)*t};};
+                const auto ab=between(p[0],p[1]),bc=between(p[1],p[2]),cd=between(p[2],p[3]),abc=between(ab,bc),bcd=between(bc,cd),on=between(abc,bcd);
+                take({{p[0],ab,abc,on}});
+                c={{on,bcd,cd,p[3]}};
+            }
+            take(c);
+        }
+        turns+=first!=last;
+        const bool two=turns==2 && count<=std::size(all);
+        const float way=area>0?1.f:-1.f; // clockwise, so that the right side goes down
+        if(!two){
+            // A pixel column through the middle of what is seen. An edge fills only what is between itself and that column.
+            // As the figure is closed, the rest cancels out.
+            how[0]=std::floor((std::clamp(left,0.f,w)+std::clamp(right,0.f,w))/2);
+            how[1]=-way;
+            for(size_t i=0;i<n;i++)bent=std::max(bent,bendSquared(curves[i].points)); // as they were, which can take more edges than their parts
+            memcpy(pieces.add(n),curves,n*sizeof(Curve));
+            return false;
+        }
+        how[1]=way;
+        memcpy(pieces.add(count),all,count*sizeof(Curve));
+        // Above and below it everything is outside: to the left of an edge at the end of the texture.
+        const auto level=[&](float from,float to){*pieces.add(1)=way>0?Curve::line({w,to},{w,from}):Curve::line({w,from},{w,to});};
+        if(top>0)level(0,top);
+        if(bottom<h)level(bottom,h);
         return true;
     }
 };
 }
-
-
-
-
-

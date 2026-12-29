@@ -2,6 +2,7 @@
 #include "host.h"
 #include "log.h"
 #include "textures.h"
+#include "lookup.h"
 #include "scene.hooks.h"
 #include <dxgi.h>
 #include <wrl/client.h>
@@ -12,6 +13,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string_view>
 #include <unordered_set>
 #include <utility>
@@ -68,17 +70,17 @@ std::optional<uint64_t> cacheLimitBytes() {
     return std::nullopt;
 }
 
-std::mutex& issuedMutex() {
-    static auto* m = new std::mutex;
+std::shared_mutex& issuedMutex() { // faster than std::mutex
+    static auto* m = new std::shared_mutex;
     return *m;
 }
 
-std::unordered_set<const void*>& issued() {
-    static auto* s = new std::unordered_set<const void*>;
+std::unordered_set<const void*, preview::AddressHash>& issued() {
+    static auto* s = new std::unordered_set<const void*, preview::AddressHash>;
     return *s;
 }
 
-std::mutex settingsMutex;
+std::shared_mutex settingsMutex;
 uint64_t automaticLimit = 0;
 Budget* activeBudget = nullptr;
 
@@ -251,7 +253,7 @@ std::shared_ptr<void> makeGpuImage(ID3D11Texture2D* source, ID3D11Texture2D** fi
 }
 
 bool isGpuImage(const void* image) {
-    std::lock_guard l(issuedMutex());
+    std::shared_lock l(issuedMutex());
     return issued().contains(image);
 }
 
