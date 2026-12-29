@@ -57,6 +57,7 @@ struct Outline final : ID2D1SimplifiedGeometrySink {
 
 // The middle line of a stroke with mitered corners. Its two sides, one of them backwards, enclose the stroke's area.
 struct Stroke final : ID2D1SimplifiedGeometrySink {
+    static constexpr size_t most=128; // each side takes as many of the edges of an Outline
     std::vector<D2D1_POINT_2F> points;
     bool started=false,valid=true;
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID,void** out) override {if(out)*out=nullptr;return E_NOINTERFACE;}
@@ -69,13 +70,25 @@ struct Stroke final : ID2D1SimplifiedGeometrySink {
         for(UINT i=0;i<n;i++)if(std::hypot(p[i].x-points.back().x,p[i].y-points.back().y)>1e-3f)points.push_back(p[i]);
     }
     void STDMETHODCALLTYPE AddBeziers(const D2D1_BEZIER_SEGMENT*,UINT) override {valid=false;}
-    void STDMETHODCALLTYPE EndFigure(D2D1_FIGURE_END end) override {valid=valid && end==D2D1_FIGURE_END_CLOSED;}
+    void STDMETHODCALLTYPE EndFigure(D2D1_FIGURE_END end) override {
+        valid=valid && end==D2D1_FIGURE_END_CLOSED;
+        while(points.size()>1 && std::hypot(points.front().x-points.back().x,points.front().y-points.back().y)<=1e-3f)points.pop_back();
+    }
     HRESULT STDMETHODCALLTYPE Close() override {return S_OK;}
+    // Takes the points of a path. A circle over 285 pixels has too many of them within 1/16 of a pixel. Direct2D allows
+    // itself 1/4, so go up to that. Not over 512x512: at 680 the GPU needs three times as long as with Direct2D.
+    bool trace(ID2D1Geometry* path,UINT w,UINT h){
+        for(float off=.0625f;;off*=2){
+            points.clear();
+            started=false;valid=true;
+            if(FAILED(path->Simplify(D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES,nullptr,off,this)))return false;
+            if(points.size()<=most || off>=.25f || w*h>1u<<18)return true;
+        }
+    }
     // False where a side folds back on itself, or where Direct2D would cut the corner off.
     bool sides(float half,Outline& out){
-        while(points.size()>1 && std::hypot(points.front().x-points.back().x,points.front().y-points.back().y)<=1e-3f)points.pop_back();
         const size_t n=points.size();
-        if(!valid || n<3 || n>128 || !(half>0))return false;
+        if(!valid || n<3 || n>most || !(half>0))return false;
         std::vector<D2D1_POINT_2F> along(n),side[2];
         for(size_t i=0;i<n;i++){
             const float x=points[(i+1)%n].x-points[i].x,y=points[(i+1)%n].y-points[i].y,l=std::hypot(x,y);

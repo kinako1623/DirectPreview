@@ -147,8 +147,8 @@ public:
     // The kept model, made on its first use, or nothing if it does not fit.
     std::shared_ptr<Model> get(const std::shared_ptr<void>& model,size_t stride){
         std::lock_guard hold(lock);
-        purge();
-        if(const auto found=all.find(model.get());found!=all.end())return found->second;
+        if(const auto found=all.find(model.get());found!=all.end() && !found->second->source.expired())return found->second;
+        purge(); // the host drops a model to make room for another
         const BYTE *first,*last;
         memcpy(&first,model.get(),8);
         memcpy(&last,static_cast<const BYTE*>(model.get())+8,8);

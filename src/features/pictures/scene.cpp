@@ -1,6 +1,7 @@
 #include "pictures.h"
 #include "host.h"
 #include "log.h"
+#include "textures.h"
 #include "scene.hooks.h"
 #include <dxgi.h>
 #include <wrl/client.h>
@@ -111,9 +112,20 @@ ComPtr<ID3D11Texture2D> takeSpare(std::vector<Spare>::iterator at) {
     return texture;
 }
 
+// After a texture was let go here instead of by the host. The views kept for it would hold it until the playback ends.
+void released(uint64_t bytes) {
+    if (preview::views.on) preview::views.released(bytes);
+}
+
+void dropSpare() {
+    const auto bytes = spares().front().bytes;
+    takeSpare(spares().begin()).Reset();
+    released(bytes);
+}
+
 void applyLimit() {
     auto limit = chosenLimit().value_or(automaticLimit);
-    while (!spares().empty()) takeSpare(spares().begin());
+    while (!spares().empty()) dropSpare();
     activeBudget->limit = limit;
     host::log(L"GPU 画像の上限 %llu MiB", (unsigned long long)(limit >> 20));
 }
@@ -166,7 +178,7 @@ std::shared_ptr<void> makeGpuImage(ID3D11Texture2D* source, ID3D11Texture2D** fi
             if (const auto same = spareLike(d); same != spares().end()) previous = takeSpare(same);
         while (!budget.take(bytes)) {
             if (spares().empty()) return fallback(budgetFallbacks, L"GPU 画像の合計が上限に達しました");
-            takeSpare(spares().begin());
+            dropSpare();
         }
     }
     if (previous) {
@@ -204,6 +216,7 @@ std::shared_ptr<void> makeGpuImage(ID3D11Texture2D* source, ID3D11Texture2D** fi
     }
     auto image = std::shared_ptr<void>(g, [b = &budget, take](void* p) {
         auto* g = static_cast<GpuImage*>(p);
+        bool shared;
         {
             std::lock_guard l(issuedMutex());
             issued().erase(g);
@@ -212,17 +225,20 @@ std::shared_ptr<void> makeGpuImage(ID3D11Texture2D* source, ID3D11Texture2D** fi
             std::lock_guard lock(settingsMutex);
             b->used -= g->bytes;
             // An object may still show it. Then the last one of them hands it back to the host.
-            const bool shared = g->texture && buffers::leave(g->texture);
+            shared = g->texture && buffers::leave(g->texture);
             D3D11_TEXTURE2D_DESC desc;
             if (take && g->texture && !shared && (g->texture->GetDesc(&desc), spareLike(desc) == spares().end())) {
-                if (spares().size() == mostSpares) takeSpare(spares().begin());
+                if (spares().size() == mostSpares) dropSpare();
                 if (b->take(g->bytes)) {
                     spares().push_back({{}, desc, g->bytes});
                     spares().back().texture.Attach(std::exchange(g->texture, nullptr));
                 }
             }
         }
-        if (g->texture) g->texture->Release();
+        if (g->texture) {
+            g->texture->Release();
+            if (!shared) released(g->bytes);
+        }
         delete g;
     });
     if (take) {

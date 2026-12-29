@@ -500,6 +500,48 @@ void testFigures(ID3D11Device* dev){
     assert(!line({{0,0},{8,0},{4,.2f}},1,none));                 // too sharp
     assert(!line({{2,2},{3,2},{3,7},{2,7}},4,none));             // wider than the shape
     puts("PASS: a line is painted between its two sides");
+    // Circles with a line, up to the size that is left to Direct2D. Every pixel within a quarter of the exact ring.
+    ComPtr<ID2D1Factory> factory;
+    assert(SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,factory.GetAddressOf())));
+    D3D11_TEXTURE2D_DESC big=d;
+    big.Width=big.Height=1024;
+    ComPtr<ID3D11Texture2D> all;
+    assert(SUCCEEDED(dev->CreateTexture2D(&big,nullptr,&all)));
+    const auto exact=[](double x,double y,double r){ // how much of a pixel is inside a circle around 0,0
+        const double far_=std::hypot(std::abs(x)+.5,std::abs(y)+.5),near_=std::hypot(std::max(std::abs(x)-.5,0.),std::max(std::abs(y)-.5,0.));
+        if(far_<=r)return 1.;
+        if(near_>=r)return 0.;
+        int in=0;
+        for(int i=0;i<16;i++)for(int j=0;j<16;j++)in+=std::hypot(x+(i-7.5)/16,y+(j-7.5)/16)<r;
+        return in/256.;
+    };
+    painter.adapter.Reset(); // how much video memory other programs leave must not decide this
+    for(const UINT size:{100u,280u,300u,480u,512u,513u}){
+        const float width=10,r=(size-width)/2,c=size/2.f;
+        ComPtr<ID2D1EllipseGeometry> circle;
+        Stroke stroke;
+        Outline ring(size,size,color);
+        assert(SUCCEEDED(factory->CreateEllipseGeometry(D2D1_ELLIPSE{{c,c},r,r},&circle)) && stroke.trace(circle.Get(),size,size));
+        Stroke fine;
+        assert(SUCCEEDED(circle->Simplify(D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES,nullptr,.0625f,&fine)));
+        if(size>512){assert(fine.points.size()>Stroke::most && !stroke.sides(width/2,ring));continue;}
+        assert((stroke.points.size()==fine.points.size())==(fine.points.size()<=Stroke::most)); // the usual ones stay as they were
+        assert(stroke.sides(width/2,ring) && painter.paint(dc.Get(),ring.data,nowhere));
+        const D3D11_BOX box{0,0,0,size,size,1};
+        dc->CopySubresourceRegion(all.Get(),0,0,0,0,painter.target.Get(),0,&box);
+        D3D11_MAPPED_SUBRESOURCE m{};
+        assert(SUCCEEDED(dc->Map(all.Get(),0,D3D11_MAP_READ,0,&m)));
+        double most=0,sum=0,want=0;
+        for(UINT y=0;y<size;y++)for(UINT x=0;x<size;x++){
+            const double alpha=DirectX::PackedVector::XMConvertHalfToFloat((reinterpret_cast<const WORD*>(static_cast<BYTE*>(m.pData)+y*m.RowPitch)+4*x)[3]);
+            const double e=exact(x+.5-c,y+.5-c,r+width/2)-exact(x+.5-c,y+.5-c,r-width/2);
+            most=std::max(most,std::abs(alpha-e));sum+=alpha;want+=e;
+        }
+        dc->Unmap(all.Get(),0);
+        printf("  circle of %u: %zu points, off by %.3f at most, area by %.3f%%\n",size,stroke.points.size(),most,100*std::abs(sum/want-1));
+        assert(most<.25 && std::abs(sum/want-1)<.002);
+    }
+    puts("PASS: large circles keep their line on the GPU");
 }
 void testTexts(ID3D11Device* dev){
     constexpr UINT size=64;
@@ -765,6 +807,16 @@ void testModels(ID3D11Device* dev){
             }
         }
     }
+    // A model the host has dropped goes when it has loaded another.
+    const auto one=modelBytes.load();
+    const auto copy=[&]{return std::make_shared<std::vector<Material>>(*source);};
+    auto old=copy();
+    assert(models.get(old,sizeof(Material)) && modelBytes>one);
+    old.reset();
+    auto next=copy();
+    const auto two=modelBytes.load();
+    assert(models.get(source,sizeof(Material))==model && models.get(next,sizeof(Material)) && modelBytes==two);
+    next.reset();
     model.reset();
     source.reset(); // the host drops a model from its cache
     models.clear(false);
@@ -941,6 +993,26 @@ template<int library>void testScripts(const wchar_t* file){
     }
     assert(Kept::reused>1500 && Kept::parsed<250); // the one that does not parse is tried every time
     assert(run(L,"local a=1.0;local a=2.0;return a",true)==run(R,"local a=1.0;local a=2.0;return a",false));
+    // Settings without a value and tables of constants do not keep the numbers after them from moving.
+    const auto parses=[&](const std::string& before,const char* script){
+        const auto from=Kept::parsed.load();
+        for(int i=0;i<20;i++){
+            const auto s="local n="+std::to_string(i)+";"+before+"local a="+std::to_string(i*.5)+";"+script;
+            assert(run(L,s,true)==run(R,s,false));
+        }
+        return Kept::parsed-from;
+    };
+    assert(parses("local c=nil;","return tostring(c)..n..a")==2);
+    assert(parses("local t={};local u={1,-2.5,{0xff,.5,1e3},nil,true};","u[1]=u[1]+1 return #t..u[1]..u[2]..u[3][1]..u[3][2]..u[3][3]..a")==2);
+    assert(parses("local g={{col=0xff8000,pos=0.000000},{col=nil,pos=1.000000}};","return g[1].col..tostring(g[2].col)..g[2].pos..a")==2);
+    // What a table takes from elsewhere depends on the order, and a comment hides what follows.
+    assert(parses("local t={a};","return tostring(t[1])..a")==20);
+    assert(parses("local t={x=a,y=n};","return tostring(t.x)..t.y..a")==20);
+    assert(parses("local t={math.abs(-n)};","return t[1]..a")==20);
+    assert(parses("local t={a==nil};","return tostring(t[1])..a")==20);
+    assert(parses("local t={\"}\"};","return t[1]..a")==20);
+    assert(parses("local t={1,--2};","\n} return #t")==20);
+    assert(parses("local t={1;","return a")==20);
     Kept::forget(L);close(L);
     for(int i=0;i<600;i++)for(int j=0;j<2;j++){const auto s="local a=1.5;return a+"+std::to_string(i);assert(run(R,s,true)==run(R,s,false));} // more than are kept
     Kept::forget(R);close(R);

@@ -49,10 +49,8 @@ FigureBuffer** drawFigure(Figure* shape,FigureBuffer** out,void* scene,UINT w,UI
         makePath(shape->path(),&path,from,from,width-less,height-less);
         preview::Outline outline(w,h,rgba);
         preview::Stroke stroke;
-        ID2D1SimplifiedGeometrySink* sink=&outline;
-        if(stroked)sink=&stroke;
-        if(path && SUCCEEDED(path->Simplify(D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES,nullptr,0.0625f,sink))
-           && (stroked?stroke.sides(line*.5f,outline):SUCCEEDED(outline.Close()))){
+        if(path && (stroked?stroke.trace(path.Get(),w,h) && stroke.sides(line*.5f,outline):
+                    SUCCEEDED(path->Simplify(D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES,nullptr,0.0625f,&outline)) && SUCCEEDED(outline.Close()))){
             std::lock_guard lock(figureGate);
             auto allocate=[&]{
                 *out=newBuffer(w,h,DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -84,7 +82,8 @@ using drawing::figureGate,drawing::painting;
 std::atomic<bool> gpuTexts{false};
 // The host widens every glyph outline with Direct2D on the CPU and opens and flushes a target per text
 // object. While a text is laid out here its outlines go to TextPainter instead. Direct2D opens on the same
-// picture only if something else comes up (emoji, images, strikethrough, a sharp outline) and draws the rest.
+// picture only if something else comes up. After emoji, images and strikethrough TextPainter goes on with letters
+// that have an outline. Without one, or with a sharp or huge one, Direct2D draws the rest.
 struct Canvas { ID2D1Bitmap1* bitmap; ID2D1DeviceContext* dc; };
 struct TextPass;
 thread_local TextPass* textPass{};
@@ -93,7 +92,8 @@ struct TextPass {
     Canvas canvas{};
     ComPtr<ID2D1Multithread> guard;
     std::unique_lock<std::mutex> lock{figureGate,std::defer_lock};
-    bool native=false;
+    bool begun=false,native=false; // Direct2D has the picture, and is the one that draws
+    bool painter=true;             // TextPainter may still draw
     explicit TextPass(FigureBuffer* target):out(target){
         canvas.dc=gpu::service()->canvas();
         const auto factory=drawingService()->factory();
@@ -107,16 +107,24 @@ struct TextPass {
     void open(){
         if(native)return;
         painting.texts.flush();
-        openCanvas(&canvas,out);
-        canvas.dc->SetTarget(canvas.bitmap);
-        canvas.dc->BeginDraw();
-        native=true;
+        if(!begun){
+            openCanvas(&canvas,out);
+            canvas.dc->SetTarget(canvas.bitmap);
+            canvas.dc->BeginDraw();
+        }
+        begun=native=true;
+    }
+    // TextPainter took an outline. What Direct2D has so far comes before it.
+    void back(){
+        if(!native || painting.texts.glyphs.empty())return;
+        canvas.dc->Flush();
+        native=false;
     }
     // Also runs if the host throws, like its own cleanup.
     ~TextPass(){
         textPass=nullptr;
-        if(native)canvas.dc->EndDraw();
-        else painting.texts.flush();
+        if(!native)painting.texts.flush();
+        if(begun)canvas.dc->EndDraw();
         if(canvas.bitmap){canvas.dc->SetTarget(nullptr);canvas.bitmap->Release();}
         guard->Leave();
     }
@@ -131,7 +139,7 @@ void renderText(Text* text,FigureBuffer* out){
         if(textPass){
             layOut(text,&pass.canvas);
             ++painting.counts.texts;
-            painting.counts.mixedTexts+=pass.native;
+            painting.counts.mixedTexts+=pass.begun;
             return;
         }
     }
@@ -148,24 +156,27 @@ D2D1_COLOR_F brushColor(ID2D1Brush* brush){
 preview::GlyphOutline glyphOutline; // under figureGate, like the painter
 std::atomic<bool> directOutlines{true};
 HRESULT createPath(ID2D1Factory* factory,ID2D1PathGeometry** out){
-    if(_ReturnAddress()!=asksForPath() || !textPass || textPass->native || !directOutlines)return original::createPath(factory,out);
+    if(_ReturnAddress()!=asksForPath() || !textPass || !textPass->painter || !directOutlines)return original::createPath(factory,out);
     *out=&glyphOutline;
     return S_OK;
 }
 void drawOutline(Canvas* canvas,ID2D1Geometry* shape,ID2D1Brush* fill,float x,float y,
                  ID2D1Brush* line,float width,ID2D1StrokeStyle* style,const D2D1_MATRIX_3X2_F* transform){
     const bool ours=shape==&glyphOutline;
-    if(textPass && !textPass->native){
+    if(textPass && textPass->painter){
         if(!(width>0))line=nullptr;
         D2D1_MATRIX_3X2_F m{1,0,0,1,0,0};
         if(transform)m=*transform;
         m._31+=x;m._32+=y;
         ComPtr<ID2D1PathGeometry> path;
         const bool round=!line || (style && style->GetLineJoin()==D2D1_LINE_JOIN_ROUND && style->GetDashStyle()==D2D1_DASH_STYLE_SOLID);
-        if(round && (ours?painting.texts.draw(glyphOutline,m,brushColor(fill),brushColor(line),line?width:0):
-                     SUCCEEDED(shape->QueryInterface(IID_PPV_ARGS(&path))) &&
-                     painting.texts.draw(path.Get(),m,brushColor(fill),brushColor(line),line?width:0)))return;
+        // Going back from Direct2D pays off where it would have to widen the outline.
+        if(round && (line || !textPass->native) &&
+           (ours?painting.texts.draw(glyphOutline,m,brushColor(fill),brushColor(line),line?width:0):
+                 SUCCEEDED(shape->QueryInterface(IID_PPV_ARGS(&path))) &&
+                 painting.texts.draw(path.Get(),m,brushColor(fill),brushColor(line),line?width:0)))return textPass->back();
         textPass->open();
+        textPass->painter=false;
     }
     ComPtr<ID2D1PathGeometry> real;
     if(ours){
@@ -175,11 +186,14 @@ void drawOutline(Canvas* canvas,ID2D1Geometry* shape,ID2D1Brush* fill,float x,fl
     original::drawOutline(canvas,shape,fill,x,y,line,width,style,transform);
 }
 bool colorGlyph(Text* text,float x,float y){
-    if(textPass && !textPass->native){
+    if(textPass && textPass->painter){
         auto font=fontFace(text->ownFont()?reinterpret_cast<BYTE*>(&text->ownFont()):&text->font());
         ComPtr<IDWriteFontFace2> face;
         if(SUCCEEDED(font->QueryInterface(IID_PPV_ARGS(&face))) && !face->IsColorFont())return false;
         textPass->open();
+        // Without a color in this font it comes back as an outline. Do not change over for every such letter.
+        textPass->painter=original::colorGlyph(text,x,y);
+        return textPass->painter;
     }
     return original::colorGlyph(text,x,y);
 }

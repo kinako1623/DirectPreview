@@ -24,7 +24,6 @@ struct ScriptText {
     std::vector<double> numbers;
     size_t head=0; // where the settings end
     explicit ScriptText(std::string_view s){
-        const auto word=[](unsigned char c){return c=='_' || c>=0x80 || (c>='0' && c<='9') || (c>='A' && c<='Z') || (c>='a' && c<='z');};
         size_t from=0,at=0;
         while(s.compare(at,6,"local ")==0){
             size_t end=at+6;
@@ -33,7 +32,7 @@ struct ScriptText {
             if(name.empty() || end+1>=s.size() || s[end]!='=')break;
             const size_t value=end+1;
             const char c=s[value];
-            if((c>='0' && c<='9') || (c=='-' && s[value+1]>='0' && s[value+1]<='9')){
+            if(digit(c) || (c=='-' && digit(s[value+1]))){
                 double n;
                 const auto got=std::from_chars(s.data()+value,s.data()+s.size(),n);
                 end=got.ptr-s.data();
@@ -46,7 +45,15 @@ struct ScriptText {
                 if(++end>=s.size() || s[end]!=';' || s[end-1]!='"')break;
                 fixed.push_back(name);
             }
-            else if(s.compare(value,5,"true;")==0 || s.compare(value,6,"false;")==0){end=value+(c=='t'?4:5);fixed.push_back(name);}
+            else if(c=='{'){
+                end=tableEnd(s,value);
+                if(end>=s.size() || s[end]!=';')break;
+                fixed.push_back(name);
+            }
+            else if(s.compare(value,4,"nil;")==0 || s.compare(value,5,"true;")==0 || s.compare(value,6,"false;")==0){
+                end=s.find(';',value);
+                fixed.push_back(name);
+            }
             else break;
             at=end+1;
         }
@@ -89,6 +96,28 @@ struct ScriptText {
     }
 private:
     std::vector<std::string_view> fixed;
+    static bool digit(char c){return c>='0' && c<='9';}
+    static bool word(unsigned char c){return c=='_' || c>=0x80 || digit(c) || (c>='A' && c<='Z') || (c>='a' && c<='z');}
+    // Where a table of constants ends, or npos. Any other name in it may stand for one of the settings, and the numbers
+    // among them change places.
+    static size_t tableEnd(std::string_view s,size_t at){
+        for(int depth=0;at<s.size();){
+            const char c=s[at];
+            if(c=='}' && depth==1)return at+1;
+            if(c=='{' || c=='}'){depth+=c=='{'?1:-1;at++;}
+            else if(c==',' || c==' ' || (c=='-' && s.compare(at,2,"--")!=0))at++;
+            else if(word(c) || c=='.'){
+                const size_t from=at;
+                while(at<s.size() && (word(s[at]) || s[at]=='.'))at++;
+                const auto token=s.substr(from,at-from);
+                if(digit(c) || (token.size()>1 && c=='.' && digit(token[1])) || token=="nil" || token=="true" || token=="false")continue;
+                if(at+1>=s.size() || s[at]!='=' || s[at+1]=='=')break; // not the name of a field
+                at++;
+            }
+            else break;
+        }
+        return s.npos;
+    }
 };
 template<int module>class Scripts { // one for each Lua library
 public:
