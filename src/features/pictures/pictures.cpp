@@ -27,6 +27,9 @@ void markUnset([[maybe_unused]] FigureBuffer* b){
     if(SUCCEEDED(device->CreateRenderTargetView(b->texture(),nullptr,&view)))hostContext()->ClearRenderTargetView(view.Get(),magenta);
 #endif
 }
+// An option of the host. Its dialog writes it and its other threads read it without a lock, so there is none to wait for. On x64
+// each of these is one aligned move. The plugin never writes them.
+template<class T>T option(T& value){return std::atomic_ref(value).load(std::memory_order_relaxed);}
 }
 namespace blending {
 // For a blend mode the host copies the whole frame before each draw, and its shaders read from that copy only the
@@ -176,7 +179,17 @@ const Feature feature{.add=add,.settings=settings};
 }
 namespace buffers {
 std::atomic<bool> keepViews{true},keepRoom{true},roomy{false}; // roomy: while the host plays or saves
-uint64_t usualLimit(){return uint64_t(std::max(kept()->limit(),0))<<20;} // what the user has set in the host
+uint64_t usualLimit(){return uint64_t(std::max(option(kept()->limit()),0))<<20;} // what the user has set in the host
+// The host reads and writes these only under the lock of the store, and so do we. Another thread can change them right after, so
+// this is a hint: what changes the store looks again under the lock.
+struct Filled { uint64_t used,limit; };
+Filled filled(){
+    auto& store=kept()->store();
+    if(lock(&store))return {};
+    const Filled now{store.used(),store.limit()};
+    unlock(&store);
+    return now;
+}
 // Gives back what a heavier part of the playback has needed, but never less than the usual limit.
 void narrow(uint64_t need){
     auto& store=kept()->store();
@@ -194,14 +207,15 @@ uint64_t releaseTexture(Held* at,void* b,double c,double d){
     // What the host's store of released textures does not take or drops for it is gone.
     const auto desc=at->desc();
     const auto texture=at->texture();
-    const auto before=kept()->store().used();
+    const auto before=filled();
+    const auto with=before.used+preview::Room::bytes(desc);
     const auto result=original::releaseTexture(at,b,c,d);
-    const auto gone=int64_t(before+preview::Room::bytes(desc)-kept()->store().used());
+    const auto gone=with>before.limit || !usualLimit()?int64_t(with-filled().used):0; // with no limit set it keeps nothing
     if(gone>0 && preview::views.on)preview::views.released(gone);
     if(roomy){
         const auto now=GetTickCount64();
         preview::room.released(desc,gone>0,now);
-        if(kept()->store().limit()>usualLimit())if(const auto need=preview::room.needed(texture,desc,now))narrow(*need);
+        if(before.limit>usualLimit())if(const auto need=preview::room.needed(texture,desc,now))narrow(*need);
     }
     return result;
 }
@@ -247,9 +261,10 @@ void createTexture(Held* at,const D3D11_TEXTURE2D_DESC* wanted,const void* data,
     // still, on this thread, before it tells of the end, and often nothing after that.
     if(roomy && editor && editor->get_edit_state()==EDIT_HANDLE::EDIT_STATE_EDIT)settle();
     const auto desc=*wanted;
-    const auto before=kept()->store().used();
+    const bool tight=roomy && preview::room.recent(GetTickCount64()); // else there is room for all of them
+    const auto before=tight?filled().used:0;
     original::createTexture(at,wanted,data,d);
-    if(!roomy || kept()->store().used()<before)return; // one was there
+    if(!tight || filled().used<before)return; // one was there
     const auto more=preview::room.missed(desc,GetTickCount64());
     if(!more)return;
     const auto most=preview::room.most([]{return mostRoom(hostContext());},GetTickCount64());
@@ -369,7 +384,7 @@ uint64_t preloadMovie(Movie* movie,Context* context,uint64_t c,uint64_t d){
         const bool steady=run->second==frame-1;
         run->second=frame;
         // Two frames of every movie have to stay in the host's picture cache with room for other pictures.
-        const uint64_t room=uint64_t(movie->pictures()->cache().limit)<<20;
+        const uint64_t room=uint64_t(option(movie->pictures()->cache().limit))<<20;
         if(!steady || !object || frame>=object->last() || asked.bytes*3>room)return result;
     }
     BYTE section[0x20];
@@ -392,7 +407,8 @@ namespace reads {
 // its own. Where the rows are the same, let the two trade their memory instead.
 std::atomic<bool> tradeReads{true};
 // When a movie has no picture to give, its plugin leaves the buffer as it is and the host shows the picture read
-// before. The traded memory holds an older one, so mark it, and bring that picture back if the marks are still there.
+// before. The traded memory holds an older one, so mark it, and bring that picture back if the marks are still there. Not if a
+// smaller picture has come in between: the host shows what is left of both then, and we something older behind the small one.
 struct LastRead {
     std::mutex lock;
     std::shared_ptr<void> picture;
@@ -406,7 +422,7 @@ struct LastRead {
     }
 } lastRead;
 void convertPicture(Picture* picture,BITMAPINFOHEADER* header,void* data){
-    if(_ReturnAddress()!=readByPlugin() || !tradeReads)return original::convertPicture(picture,header,data);
+    if(_ReturnAddress()!=readByPlugin())return original::convertPicture(picture,header,data);
     auto& read=*reinterpret_cast<Memory*>(reinterpret_cast<BYTE*>(header)-Reading::Members::at<0x10>());
     auto& own=*reinterpret_cast<Memory*>(&picture->data());
     const UINT height=picture->h(),stride=picture->stride(),format=picture->format();
@@ -420,7 +436,7 @@ void convertPicture(Picture* picture,BITMAPINFOHEADER* header,void* data){
         memcpy(data,before.data(),std::min(before.used(),read.used()));
     }
     // A small picture must not end up with the memory of a big one: the host counts only what it uses.
-    if(!row || row!=stride || data!=read.data() || !own.data() || bytes<64 || bytes>own.capacity() || read.capacity()!=own.capacity())
+    if(!tradeReads || !row || row!=stride || data!=read.data() || !own.data() || bytes<64 || bytes>own.capacity() || read.capacity()!=own.capacity())
         return original::convertPicture(picture,header,data);
     std::swap(read.data(),own.data());
     LastRead::set(read.data(),read.used());

@@ -50,7 +50,7 @@ preview::Models files;
 std::atomic<bool> keepModels{true},modelsRight{true};
 size_t materialSize=0; // it grew by 8 bytes in 2.1.22
 thread_local std::weak_ptr<void> loadedModel;
-struct ModelDraw { std::shared_ptr<preview::Model> model; size_t at=0; };
+struct ModelDraw { std::shared_ptr<preview::Model> model; size_t at=0; bool real=false; };
 thread_local ModelDraw* modelDraw=nullptr;
 void getModel(void* cache,std::shared_ptr<void>* out,void* key,void* loader){
     const bool drawing=_ReturnAddress()==drawsModel();
@@ -63,7 +63,9 @@ void drawModel(const void* model,void* context){
     if(keepModels && source && source.get()==model)draw.model=files.get(source,materialSize);
     struct Restore { ModelDraw* prev; ~Restore(){modelDraw=prev;} } restore{modelDraw};
     modelDraw=draw.model?&draw:nullptr;
-    original::drawModel(draw.model?draw.model->standIn:model,context);
+    draw.real=!draw.model || !draw.model->checked;
+    original::drawModel(draw.real?model:draw.model->standIn,context);
+    if(draw.model && draw.real)draw.model->checked=true;
 }
 // Every picture and shape is drawn through here, a model once for each material.
 void output(Context* context,void* target,void* picture){
@@ -74,7 +76,7 @@ void output(Context* context,void* target,void* picture){
     auto& shape=*reinterpret_cast<std::shared_ptr<void>*>(&context->shape());
     draw->model->skipEmpty(draw->at);
     bool right=true;
-    auto whole=draw->model->list(draw->at,shape.get(),picture!=nullptr,
+    auto whole=draw->model->list(draw->at,shape.get(),draw->real,picture!=nullptr,
         hostContext,right);
     draw->at+=materialSize;
     if(!right)keepModels=modelsRight=false;

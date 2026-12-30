@@ -23,10 +23,15 @@ inline const std::filesystem::path& iniFile(){
     return file;
 }
 constexpr size_t bufferSize=0x88; // of a FigureBuffer
+constexpr size_t bufferRoom=bufferSize+0x100; // it may have grown
 inline gpu::FigureBuffer* newBuffer(UINT w,UINT h,UINT format){
-    constexpr size_t room=bufferSize+0x100; // it may have grown
-    const auto memory=gpu::alloc(room);
-    memset(memory,0,room);
-    return gpu::makeFigureBuffer(memory,w,h,format);
+    const auto memory=gpu::alloc(bufferRoom);
+    memset(memory,0,bufferRoom);
+    try{return gpu::makeFigureBuffer(memory,w,h,format);}
+    catch(...){gpu::freeSized(memory,bufferRoom);throw;} // there is no texture of that size
+}
+inline void dropBuffer(gpu::FigureBuffer* made){ // from newBuffer(), and nobody else has it
+    gpu::endFigureBuffer(made);
+    gpu::freeSized(made,bufferRoom);
 }
 inline ID3D11DeviceContext* hostContext(){return gpu::service()->context();}

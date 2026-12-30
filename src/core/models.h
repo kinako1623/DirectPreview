@@ -19,7 +19,7 @@ struct ModelVertex { float position[3],uv[2],normal[3]; };
 static_assert(sizeof(ModelVertex)==32);
 
 inline std::atomic<size_t> modelBytes{};
-constexpr size_t mostModelBytes=512<<20;
+constexpr size_t mostModelBytes=512<<20,perVertex=40+40+28; // the list and both buffers at their largest
 
 // A vertex list the host takes for its own: a table of functions, then a vector of 28 or 40 byte vertices.
 // The table is the host's but for its two drawing functions, without and with normals.
@@ -114,8 +114,12 @@ public:
     Model& operator=(const Model&)=delete;
     // The host skips materials without vertices. at is where the material before this one ended.
     void skipEmpty(size_t& at) const {while(at<materials.size() && !count(at))at+=stride;}
-    // The whole list for the short one the host has just made, or nothing if that one is already whole.
-    std::shared_ptr<void> list(size_t at,const void* made,bool textured,ModelList::Context context,bool& right){
+    // Once the host has drawn the real model and its vertices were like ours. Until then it gets no stand-in: with one that
+    // turns out wrong only three vertices of each material would be left.
+    bool checked=false;
+    // Our list for the one that the host has just made, of the real model or of the stand-in. Nothing if that one can be drawn
+    // as it is. A kind of list that comes up with the stand-in is only for this draw: the next one is of the real model again.
+    std::shared_ptr<void> list(size_t at,const void* made,bool real_,bool textured,ModelList::Context context,bool& right){
         const auto n=at<materials.size()?count(at):0;
         if(n<=3)return {};
         const void* const* table;
@@ -123,15 +127,26 @@ public:
         memcpy(&table,made,8);
         memcpy(&sample,static_cast<const BYTE*>(made)+8,8);
         memcpy(&end,static_cast<const BYTE*>(made)+16,8);
-        const auto size=UINT((end-sample)/3);
+        const size_t there=real_?n:3;
+        const auto size=UINT((end-sample)/there);
         std::lock_guard hold(lock);
         auto& kinds=lists[at/stride];
         for(auto& k:kinds)if(k.first==table)return k.second;
-        if(size!=28 && size!=40){right=false;return {};}
+        if((size!=28 && size!=40) || size_t(end-sample)!=size*there){right=false;return {};}
         const auto kept=std::make_shared<ModelList>(table,sample,size,vertices(at),n,textured,context);
         const BYTE* first;
         memcpy(&first,reinterpret_cast<const BYTE*>(kept.get())+8,8);
-        right=!memcmp(first,sample,size*3);
+        right=!memcmp(first,sample,size*(there/3*3));
+        if(!real_){checked=false;return kept;}
+        if(!right)return {};
+        // Every material was counted with one kind.
+        if(const size_t more=n*perVertex;!kinds.empty()){
+            if(modelBytes+more>mostModelBytes){
+                charge(0-(kinds.size()-1)*more);
+                kinds.clear();
+            }
+            else charge(more);
+        }
         return kinds.emplace_back(table,kept).second;
     }
 private:
@@ -141,6 +156,7 @@ private:
     std::shared_mutex lock; // faster than std::mutex
     // For each material, by the kind of list: it changes when the picture of a material appears or disappears.
     std::vector<std::vector<std::pair<const void*,std::shared_ptr<ModelList>>>> lists;
+    void charge(size_t more){bytes+=more;modelBytes+=more;}
     const ModelVertex* vertices(size_t at) const {const ModelVertex* p;memcpy(&p,real+at,8);return p;}
     size_t count(size_t at) const {const ModelVertex* p;memcpy(&p,real+at+8,8);return p-vertices(at);}
 };
@@ -161,7 +177,7 @@ public:
             const BYTE *a,*z;
             memcpy(&a,p,8);memcpy(&z,p+8,8);
             if(z<a)return {};
-            bytes+=(z-a)/sizeof(ModelVertex)*(40+40+28); // the list and both buffers at their largest
+            bytes+=(z-a)/sizeof(ModelVertex)*perVertex;
         }
         if(modelBytes+bytes>mostModelBytes)return {};
         return all[model.get()]=std::make_shared<Model>(model,first,last,stride,bytes);

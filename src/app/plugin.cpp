@@ -65,7 +65,8 @@ void uninstall(){
     std::lock_guard lock(turning);
     if(hooks)finish(true); // what a late onState() would do, while the hooks are in place: memory goes back through one of them
     gone=true;
-    if(hooks && hooks->close()){delete hooks;hooks=nullptr;}
+    // Other threads may still read movies, which goes through our hooks.
+    if(hooks && hooks->close(true)){delete hooks;hooks=nullptr;}
     for(const auto part:features())if(part->closed)part->closed();
 }
 }

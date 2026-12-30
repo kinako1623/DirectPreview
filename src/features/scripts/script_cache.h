@@ -245,7 +245,7 @@ private:
         return 0;
     }
     static int numbers(lua_State* L){
-        checkstack<module>(L,int(given.size()));
+        if(!checkstack<module>(L,int(given.size())))return raise<module>(L,"stack overflow"); // does not come back
         for(double n:given)pushnumber<module>(L,n);
         return int(given.size());
     }

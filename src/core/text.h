@@ -191,7 +191,8 @@ struct TextPainter {
     GlyphOutline streamed;
     UINT cursor{},x{},y{},row{};
     bool dirty=true,stroked=false;
-    ID3D11Texture2D* target{};
+    Ptr<ID3D11RenderTargetView> output; // from begin() to end()
+    bool lost=false;
     float width{},height{};
 
     bool init(ID3D11Device* dev){
@@ -249,8 +250,17 @@ struct TextPainter {
         if(!init(owner.Get()))return false;
         D3D11_TEXTURE2D_DESC d;
         texture->GetDesc(&d);
-        target=texture;width=float(d.Width);height=float(d.Height);
-        return true;
+        width=float(d.Width);height=float(d.Height);
+        lost=false;
+        views.get(texture,output.ReleaseAndGetAddressOf(),[&](auto out){device->CreateRenderTargetView(texture,nullptr,out);});
+        return output!=nullptr;
+    }
+    // After the last flush. False if the GPU did not take all of the glyphs. The picture is empty again then.
+    bool end(){
+        const float none[4]{};
+        if(lost)dc->ClearRenderTargetView(output.Get(),none);
+        output.Reset();
+        return !lost;
     }
     // False means the caller has to draw this outline itself. Nothing was added then.
     bool draw(ID2D1PathGeometry* path,const D2D1_MATRIX_3X2_F& matrix,const D2D1_COLOR_F& fill,const D2D1_COLOR_F& stroke,float lineWidth){
@@ -326,11 +336,9 @@ struct TextPainter {
         if(glyphs.empty())return;
         const UINT curveBytes=UINT(parts.size()*sizeof(Part)),glyphBytes=UINT(glyphs.size()*sizeof(Glyph));
         if(cursor+curveBytes+glyphBytes>ringBytes)cursor=0;
-        Ptr<ID3D11RenderTargetView> output;
         D3D11_MAPPED_SUBRESOURCE m{};
-        views.get(target,output.GetAddressOf(),[&](auto out){device->CreateRenderTargetView(target,nullptr,out);});
-        if(output &&
-           SUCCEEDED(dc->Map(ring.Get(),0,cursor?D3D11_MAP_WRITE_NO_OVERWRITE:D3D11_MAP_WRITE_DISCARD,0,&m))){
+        if(FAILED(dc->Map(ring.Get(),0,cursor?D3D11_MAP_WRITE_NO_OVERWRITE:D3D11_MAP_WRITE_DISCARD,0,&m)))lost=true;
+        else{
             memcpy(static_cast<BYTE*>(m.pData)+cursor,parts.data(),curveBytes);
             memcpy(static_cast<BYTE*>(m.pData)+cursor+curveBytes,glyphs.data(),glyphBytes);
             dc->Unmap(ring.Get(),0);

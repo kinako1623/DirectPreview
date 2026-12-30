@@ -41,6 +41,8 @@ part gpu
 data Service* service = 0x5c2918
 call void* alloc(size_t size) = 0x2eb4c4
 call FigureBuffer* makeFigureBuffer(void* at, UINT w, UINT h, UINT format) = 0x1f4850
+call void endFigureBuffer(FigureBuffer* b) = 0x1f4700
+call void freeSized(void* at, size_t size) = 0x2eb490
 check 0x1f2b30
 struct Service
     ID3D11DeviceContext* context = 0x110 in 0x1f2b30

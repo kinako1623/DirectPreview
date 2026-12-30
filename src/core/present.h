@@ -237,7 +237,8 @@ struct Queue {
         }
         else encoder->CopyResource(f->write.Get(),rgba);
         ++pushed;
-        if(marker)marker->Signal(fence.Get(),pushed); // ReleaseSync submits it with the frame
+        // ReleaseSync submits it with the frame. Without it everybody would wait for a value that never comes.
+        if(marker && FAILED(marker->Signal(fence.Get(),pushed))){fence.Reset();marker.Reset();}
         if(FAILED(f->producer->ReleaseSync(1))){*f={};return false;}
         f->key=key;
         f->pushed=pushed;

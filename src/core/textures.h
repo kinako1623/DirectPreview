@@ -103,6 +103,7 @@ class Room {
 public:
     static constexpr uint64_t moment=250; // ms, some frames even at 20 fps
     static uint64_t bytes(const D3D11_TEXTURE2D_DESC& d){return uint64_t(d.Width)*d.Height*8;} // as the host counts
+    bool recent(uint64_t now) const {const uint64_t at=lastDrop;return at && now-at<=moment;} // the store has dropped something
     void released(const D3D11_TEXTURE2D_DESC& d,bool dropped,uint64_t now){
         if(dropped)lastDrop=now;
         else if(!recent(now))return; // there is room for all of them
@@ -144,7 +145,6 @@ private:
     uint64_t limit=0,asked=0;
     std::unordered_set<const void*,AddressHash> came;
     uint64_t began=0,sum=0,earlier=0;
-    bool recent(uint64_t now) const {const uint64_t at=lastDrop;return at && now-at<=moment;}
     static uint64_t key(const D3D11_TEXTURE2D_DESC& d){
         const auto two=[](UINT a,UINT b){return a|uint64_t(b)<<32;};
         return two(d.Width,d.Height)*0x9e3779b97f4a7c15+two(d.Format,d.BindFlags)*0xc2b2ae3d27d4eb4f+

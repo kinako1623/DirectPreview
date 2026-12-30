@@ -490,7 +490,12 @@ void updateSound(Player* player){
     // The host stops at 64 buffers. Where pieces are left over it ran out of them first, so there is room for one more.
     pieces.send();
 }
-bool install(avihook::Group& group,const nsb::Image& disk){return hasAll(disk) && (lookTimer=fineTimer()) && add(group,disk);}
+bool install(avihook::Group& group,const nsb::Image& disk){
+    struct Timer { HANDLE handle; ~Timer(){if(handle)CloseHandle(handle);} } timer{hasAll(disk)?fineTimer():nullptr};
+    if(!timer.handle || !add(group,disk))return false;
+    lookTimer=std::exchange(timer.handle,nullptr); // the host closes it once a playback has taken it
+    return true;
+}
 Setting settings[]{{IDC_YIELD,L"YieldWait",{{"wait",&yieldWait}},[]{return added;}}};
 const Feature feature{.add=install,.settings=settings,.changed=[]{pollWindow.set(yieldWait);}};
 }

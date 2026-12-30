@@ -42,14 +42,16 @@ namespace texts {
 using namespace gpu;
 using Build=avihook::Build<Known>;
 struct Canvas;
+struct Letter;
 struct Text;
 struct Drawing;
 struct Text {
-    using Members=Build::Layout<avihook::See<0x1f9bf0,0x58,0>,avihook::See<0x1f8cd0,0x118,0>,avihook::See<0x1f7fd0,0x1bc,0>,avihook::See<0x1f9600,0x3a0,1>,avihook::See<0x1f7d80,0x410,0>>;
+    using Members=Build::Layout<avihook::See<0x1f9bf0,0x58,0>,avihook::See<0x1f8cd0,0x118,0>,avihook::See<0x1f7fd0,0x1bc,0>,avihook::See<0x1f9600,0x3a0,1>,avihook::See<0x1f93c0,0x3e8,0>,avihook::See<0x1f7d80,0x410,0>>;
     BYTE& font() const {return avihook::member<BYTE>(this,Members::at<0x58>());}
     void*& ownFont() const {return avihook::member<void*>(this,Members::at<0x118>());}
     int& length() const {return avihook::member<int>(this,Members::at<0x1bc>());}
     void*& image() const {return avihook::member<void*>(this,Members::at<0x3a0>());}
+    std::vector<Letter>& letters() const {return avihook::member<std::vector<Letter>>(this,Members::at<0x3e8>());}
     BYTE& strike() const {return avihook::member<BYTE>(this,Members::at<0x410>());}
 };
 struct Drawing {
@@ -82,7 +84,7 @@ inline Drawing*& drawingService(){return avihook::member<Drawing*>(Build::at<0x5
 inline bool hasAll([[maybe_unused]] const nsb::Image& file) {
     return gpu::hasAll(file)
         && Build::ready(file,{0x1f7fd0,0x1ebe20,0x1f9bf0,0x1f9600,0x1f8100,0x1ebc40,0x1feee0,0x5c2808,0x1f8da6,0x1bbb07,0x1bca06,0x27a359,0x1f8cd0,0x29bad0})
-        && Build::ready(file,{0x1f7d80},avihook::Match::loose)
+        && Build::ready(file,{0x1f7d80,0x1f93c0},avihook::Match::loose)
         && Text::Members::sound()
         && Drawing::Members::sound();
 }

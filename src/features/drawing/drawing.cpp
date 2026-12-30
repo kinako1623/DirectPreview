@@ -72,8 +72,7 @@ FigureBuffer** drawFigure(Figure* shape,FigureBuffer** out,void* scene,UINT w,UI
                 *out=made;
                 return out;
             }
-            // Let the host draw it and handle the shortage. Only the empty holder (136 bytes) is lost.
-            if(made && made->texture())std::exchange(made->texture(),nullptr)->Release();
+            if(made)dropBuffer(made); // let the host draw it and handle the shortage
         }
     }
     auto result=usual();
@@ -95,10 +94,13 @@ std::atomic<bool> gpuTexts{false};
 // picture only if something else comes up. After emoji, images and strikethrough TextPainter goes on. After a letter with
 // a sharp or huge outline Direct2D draws the rest.
 struct Canvas { ID2D1Bitmap1* bitmap; ID2D1DeviceContext* dc; };
+struct Letter { BYTE place[0x30]; std::shared_ptr<void> path; };
+static_assert(sizeof(Letter)==0x40);
 struct TextPass;
 thread_local TextPass* textPass{};
 struct TextPass {
     FigureBuffer* out;
+    bool& drawn; // set at the end if all of it is in the picture
     Canvas canvas{};
     ComPtr<ID2D1Multithread> guard;
     std::unique_lock<std::mutex> lock{figureGate,std::defer_lock};
@@ -123,10 +125,10 @@ struct TextPass {
         plain=font;
         return true;
     }
-    explicit TextPass(FigureBuffer* target):out(target){
+    TextPass(FigureBuffer* target,bool& drawn):out(target),drawn(drawn){
         canvas.dc=gpu::service()->canvas();
         const auto factory=drawingService()->factory();
-        factory->QueryInterface(IID_PPV_ARGS(&guard));
+        if(FAILED(factory->QueryInterface(IID_PPV_ARGS(&guard))))return;
         // Direct2D's lock first: the UI thread can hold it, but never asks for it under figureGate.
         guard->Enter();
         lock.lock();
@@ -151,10 +153,12 @@ struct TextPass {
     }
     // Also runs if the host throws, like its own cleanup.
     ~TextPass(){
-        textPass=nullptr;
+        if(!guard)return;
+        const bool ours=std::exchange(textPass,nullptr)!=nullptr;
         if(!native)painting.texts.flush();
         if(begun)canvas.dc->EndDraw();
         if(canvas.bitmap){canvas.dc->SetTarget(nullptr);canvas.bitmap->Release();}
+        drawn=ours && painting.texts.end();
         guard->Leave();
     }
 };
@@ -163,15 +167,17 @@ void renderText(Text* text,FigureBuffer* out){
     // All three callers have just cleared the picture: a text, one split into characters and a script.
     if((site!=whole() && site!=split() && site!=byScript()) || !gpuTexts || !ours() || !direct ||
        !out->texture() || !text->length())return original::renderText(text,out);
+    bool drawn=false;
     {
-        TextPass pass(out);
+        TextPass pass(out,drawn);
         if(textPass){
             layOut(text,&pass.canvas);
             ++painting.counts.texts;
             painting.counts.mixedTexts+=pass.begun;
-            return;
         }
     }
+    if(drawn)return;
+    text->letters().clear(); // they come again
     original::renderText(text,out);
 }
 D2D1_COLOR_F brushColor(ID2D1Brush* brush){

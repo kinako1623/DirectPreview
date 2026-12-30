@@ -117,9 +117,11 @@ struct FigureBuffer {
 };
 inline constexpr Build::Call<0x2eb4c4,void*(size_t size)> alloc;
 inline constexpr Build::Call<0x1f4850,FigureBuffer*(void* at, UINT w, UINT h, UINT format)> makeFigureBuffer;
+inline constexpr Build::Call<0x1f4700,void(FigureBuffer* b)> endFigureBuffer;
+inline constexpr Build::Call<0x2eb490,void(void* at, size_t size)> freeSized;
 inline Service*& service(){return avihook::member<Service*>(Build::at<0x5c2918>(),0);}
 inline bool hasAll([[maybe_unused]] const nsb::Image& file) {
-    return Build::ready(file,{0x5c2918,0x2eb4c4,0x1f4850,0x1f2b30})
+    return Build::ready(file,{0x5c2918,0x2eb4c4,0x1f4850,0x1f4700,0x2eb490,0x1f2b30})
         && Service::Members::sound()
         && FigureBuffer::Members::sound();
 }

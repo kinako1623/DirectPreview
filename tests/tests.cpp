@@ -387,7 +387,7 @@ void testRoom(){
                 const D3D11_TEXTURE2D_DESC d{1024,same?1024+i:2000+frame*10+i,1,1,DXGI_FORMAT_R16G16B16A16_FLOAT,{1,0}};
                 const auto found=std::find_if(store.begin(),store.end(),[&](auto& e){return e.Height==d.Height;});
                 if(found!=store.end())store.erase(found);
-                else{++made;limit+=needed.missed(d,now);}
+                else{++made;const auto more=needed.missed(d,now);assert(!more || needed.recent(now));limit+=more;} // createTexture() asks recent() first
                 store.push_back(d);
                 bool dropped=false;
                 for(;;){
@@ -675,6 +675,21 @@ void testFigures(ID3D11Device* dev){
     assert(bound==view && !blend && shader==painter.vs[painter.curved] && !pixel && !layout && topology==D3D11_PRIMITIVE_TOPOLOGY_LINELIST);
     assert(buffer==hostBuffer && gotStride==stride && gotOffset==offset && one==1 && !memcmp(&area,&gotArea,sizeof area));
     dc->ClearState();
+    // The slots that our shaders use may be somebody else's.
+    ComPtr<ID3D11Buffer> theirs,ours,gotCorners,gotPixels;
+    ComPtr<ID3D11SamplerState> theirSampler,ourSampler,gotSampler;
+    const D3D11_BUFFER_DESC small_{64,D3D11_USAGE_DEFAULT,D3D11_BIND_CONSTANT_BUFFER};
+    D3D11_SAMPLER_DESC how{D3D11_FILTER_MIN_MAG_MIP_POINT,D3D11_TEXTURE_ADDRESS_WRAP,D3D11_TEXTURE_ADDRESS_WRAP,D3D11_TEXTURE_ADDRESS_WRAP};
+    how.ComparisonFunc=D3D11_COMPARISON_NEVER;
+    assert(SUCCEEDED(dev->CreateBuffer(&small_,nullptr,&theirs)) && SUCCEEDED(dev->CreateBuffer(&small_,nullptr,&ours)) && SUCCEEDED(dev->CreateSamplerState(&how,&theirSampler)));
+    how.AddressU=D3D11_TEXTURE_ADDRESS_CLAMP;
+    assert(SUCCEEDED(dev->CreateSamplerState(&how,&ourSampler)));
+    dc->VSSetConstantBuffers(13,1,theirs.GetAddressOf());dc->PSSetConstantBuffers(13,1,theirs.GetAddressOf());dc->PSSetSamplers(15,1,theirSampler.GetAddressOf());
+    {const HostState corners(dc.Get(),false);dc->VSSetConstantBuffers(13,1,ours.GetAddressOf());}
+    {const HostState pixels(dc.Get(),true);dc->PSSetConstantBuffers(13,1,ours.GetAddressOf());dc->PSSetSamplers(15,1,ourSampler.GetAddressOf());}
+    dc->VSGetConstantBuffers(13,1,&gotCorners);dc->PSGetConstantBuffers(13,1,&gotPixels);dc->PSGetSamplers(15,1,&gotSampler);
+    assert(gotCorners==theirs && gotPixels==theirs && gotSampler==theirSampler);
+    dc->ClearState();
     puts("PASS: figures with corners, inlets and curves cover what they should, and the host's state survives");
 }
 void testTexts(ID3D11Device* dev){
@@ -819,7 +834,24 @@ void testTexts(ID3D11Device* dev){
     painter.flush();
     read_.Reset();
     dc->PSGetShaderResources(0,1,&read_);
-    assert(!read_);
+    assert(!read_ && painter.end());
+    // The GPU does not take the second half. Then nothing may be left of the first, for the host to draw all of it.
+    begin();
+    assert(painter.draw(ring.Get(),still,red,{},0));
+    painter.flush();
+    const auto good=painter.ring;
+    const D3D11_BUFFER_DESC closed{64,D3D11_USAGE_DEFAULT,D3D11_BIND_VERTEX_BUFFER};
+    assert(SUCCEEDED(dev->CreateBuffer(&closed,nullptr,painter.ring.ReleaseAndGetAddressOf())));
+    assert(painter.draw(ring.Get(),still,red,{},0));
+    painter.flush();
+    assert(!painter.end());
+    painter.ring=good;
+    read();
+    assert(std::all_of(px.begin(),px.end(),[](float v){return v==0;}));
+    begin();
+    assert(painter.draw(ring.Get(),still,red,{},0));
+    read();
+    assert(painter.end() && std::any_of(px.begin(),px.end(),[](float v){return v>0;}));
     dc->ClearState();
     puts("PASS: text coverage, holes, round outlines, order, curves, mask turnover and host state");
 }
@@ -1052,7 +1084,22 @@ void testModels(ID3D11Device* dev){
     auto model=models.get(source,sizeof(Material));
     assert(model && models.get(source,sizeof(Material))==model && modelBytes>before);
     std::vector<BYTE> pictures[2];
-    for(int pass=0;pass<4;pass++){
+    // The host draws the real model first, and ours has to be the same to its last vertex.
+    for(const bool wrong:{true,false}){
+        size_t at=0;
+        for(int m:{0,2,3}){
+            model->skipEmpty(at);
+            const auto& v=(*source)[m].vertices;
+            HostList whole{functions+1,convert(v.data(),v.data()+v.size(),false)};
+            if(wrong)whole.vertices.back().normal[2]+=1;
+            bool right=true;
+            const auto mine=model->list(at,&whole,true,false,[]{return modelContext.Get();},right);
+            assert(m==2?right && !mine:right==!wrong && !mine==wrong);
+            at+=sizeof(Material);
+        }
+    }
+    model->checked=true;
+    for(int pass=0;pass<5;pass++){
         size_t at=0;
         auto part=static_cast<const Material*>(model->standIn[0]);
         assert(static_cast<const Material*>(model->standIn[1])==part+4);
@@ -1063,10 +1110,14 @@ void testModels(ID3D11Device* dev){
             memcpy(range,&part[m],sizeof range);
             assert(range[1]-range[0]==3 && part[1].vertices.empty());
             const bool textured=m==3 && pass>1; // the picture appears later
-            HostList made{(textured?second:functions)+1,convert(range[0],range[1],textured)};
+            // That is a new kind of list. The first one is only for its draw, and then the real model comes again.
+            const bool real=pass==3;
+            assert(real || model->checked);
+            const auto& all=(*source)[m].vertices;
+            HostList made{(textured?second:functions)+1,real?convert(all.data(),all.data()+all.size(),textured):convert(range[0],range[1],textured)};
             bool right=true;
-            auto whole=model->list(at,&made,textured,[]{return modelContext.Get();},right);
-            assert(right && !whole==(m==2));
+            auto whole=model->list(at,&made,real,textured,[]{return modelContext.Get();},right);
+            assert(right && !whole==(m==2) && (real || model->checked==!(textured && pass==2)));
             at+=sizeof(Material);
             if(!whole)continue;
             const auto expected=convert((*source)[m].vertices.data(),(*source)[m].vertices.data()+300,textured);
@@ -1078,7 +1129,7 @@ void testModels(ID3D11Device* dev){
                 hostDraws=0;
                 table[which](whole.get());
                 // Made once for each list and drawing function.
-                assert(hostDraws==(pass==0 || (textured && pass==2)));
+                assert(hostDraws==(pass==0 || (textured && pass<4)));
                 ComPtr<ID3D11Buffer> b;
                 UINT stride{},offset{};
                 modelContext->IAGetVertexBuffers(0,1,&b,&stride,&offset);
@@ -1087,6 +1138,7 @@ void testModels(ID3D11Device* dev){
                 assert(stride==(which==1?28u:40u) && !offset && d.ByteWidth==300*stride);
             }
         }
+        if(pass==3)model->checked=true; // as after any draw of the real one
     }
     // A model the host has dropped goes when it has loaded another.
     const auto one=modelBytes.load();
@@ -1112,12 +1164,24 @@ void testModels(ID3D11Device* dev){
     auto odd=std::make_shared<std::vector<Material>>(1);
     (*odd)[0].vertices.resize(8);
     const auto shown=models.get(odd,sizeof(Material));
-    HostList short_{functions+1,convert((*odd)[0].vertices.data(),(*odd)[0].vertices.data()+3,false)};
+    const auto first=(*odd)[0].vertices.data();
+    HostList plain{functions+1,convert(first,first+8,false)};
     bool right=true;
-    const auto whole=shown->list(0,&short_,false,[]{return modelContext.Get();},right);
+    const auto whole=shown->list(0,&plain,true,false,[]{return modelContext.Get();},right);
     BYTE* ends[2];
     memcpy(ends,static_cast<BYTE*>(whole.get())+8,sizeof ends);
     assert(right && ends[1]-ends[0]==6*sizeof(HostVertex));
+    // Another kind of list takes as much again. Without room for it the one before goes.
+    const auto single=modelBytes.load();
+    HostList textured{second+1,convert(first,first+8,true)};
+    assert(shown->list(0,&textured,true,true,[]{return modelContext.Get();},right) && right && modelBytes==single+8*perVertex);
+    const void* third[25];
+    memcpy(third,functions,sizeof third);
+    HostList other{third+1,convert(first,first+8,false)};
+    modelBytes+=mostModelBytes;
+    assert(shown->list(0,&other,true,false,[]{return modelContext.Get();},right) && right && modelBytes==single+mostModelBytes);
+    assert(shown->list(0,&other,true,false,[]{return modelContext.Get();},right) && modelBytes==single+mostModelBytes);
+    modelBytes-=mostModelBytes;
     void* swapped[2]; // a broken model
     memcpy(swapped,(*huge).data(),sizeof swapped);std::swap(swapped[0],swapped[1]);
     memcpy(static_cast<void*>((*huge).data()),swapped,sizeof swapped);

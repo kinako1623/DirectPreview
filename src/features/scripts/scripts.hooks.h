@@ -26,6 +26,7 @@ template<int library> inline void(*pushcclosure)(lua_State* L, int(*function)(lu
 template<int library> inline int(*setfenv)(lua_State* L, int at)=nullptr;
 template<int library> inline void(*settop)(lua_State* L, int at)=nullptr;
 template<int library> inline int(*checkstack)(lua_State* L, int room)=nullptr;
+template<int library> inline int(*raise)(lua_State* L, const char* text)=nullptr;
 template<int library> inline const void*(*topointer)(lua_State* L, int at)=nullptr;
 template<int library> bool hasAll(HMODULE from) {
     return avihook::take(from,"luaL_loadbuffer",load<library>)
@@ -40,6 +41,7 @@ template<int library> bool hasAll(HMODULE from) {
         && avihook::take(from,"lua_setfenv",setfenv<library>)
         && avihook::take(from,"lua_settop",settop<library>)
         && avihook::take(from,"lua_checkstack",checkstack<library>)
+        && avihook::take(from,"luaL_error",raise<library>)
         && avihook::take(from,"lua_topointer",topointer<library>)
         && avihook::Group::fits(from,"luaL_loadstring")
         && avihook::Group::fits(from,"lua_close");

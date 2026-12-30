@@ -213,8 +213,10 @@ public:
     }
 
     // Afterwards only lasting hooks jump into this module. With one of them, or on failure, it is pinned and cannot be unloaded.
-    [[nodiscard]] bool close() noexcept {
-        bool ok=true,left=false,pin=false;
+    // inside: a thread may still be in one of the hooks and call the original later, as when the program ends. Then the code
+    // that leads there stays, and so does the module. The functions cannot be hooked again.
+    [[nodiscard]] bool close(bool inside=false) noexcept {
+        bool ok=true,left=false,pin=inside;
         // Whoever has written over a slot since then may still call ours. That one stays, and so does the module. If two of
         // ours are in one slot, the later one goes first.
         for(auto patch:patches) patch->held=false;
@@ -233,7 +235,10 @@ public:
             } else if(MH_QueueDisableHook(item.target)!=MH_OK) ok=false;
         }
         if(!items.empty() && ok) ok=MH_ApplyQueued()==MH_OK;
-        if(ok) for(auto& item:items) item.enabled=item.bypassed;
+        if(ok) for(auto& item:items) {
+            if(inside && item.enabled) item.bypassed=library.keep=true;
+            item.enabled=item.bypassed;
+        }
         while(ok && !items.empty()) {
             if(!items.back().bypassed && MH_RemoveHook(items.back().target)!=MH_OK) ok=false;
             else items.pop_back();

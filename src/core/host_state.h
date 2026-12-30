@@ -10,7 +10,8 @@ struct HostState {
     ID3D11DeviceContext* dc;
     D3D11_PRIMITIVE_TOPOLOGY topology{};
     Microsoft::WRL::ComPtr<ID3D11InputLayout> layout;
-    Microsoft::WRL::ComPtr<ID3D11Buffer> buffer;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> buffer,constants; // the last slot of constants, for the pixels or for the corners
+    Microsoft::WRL::ComPtr<ID3D11SamplerState> sampler;
     UINT stride{},offset{},areas{D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE},samples{};
     Microsoft::WRL::ComPtr<ID3D11VertexShader> vs;Microsoft::WRL::ComPtr<ID3D11HullShader> hs;Microsoft::WRL::ComPtr<ID3D11DomainShader> ds;Microsoft::WRL::ComPtr<ID3D11GeometryShader> gs;Microsoft::WRL::ComPtr<ID3D11PixelShader> ps;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> resource;
@@ -27,7 +28,10 @@ struct HostState {
             dc->IAGetInputLayout(&layout);
             dc->IAGetVertexBuffers(0,1,&buffer,&stride,&offset);
             dc->PSGetShaderResources(0,1,&resource);
+            dc->PSGetConstantBuffers(13,1,&constants);
+            dc->PSGetSamplers(15,1,&sampler);
         }
+        else dc->VSGetConstantBuffers(13,1,&constants);
         dc->VSGetShader(&vs,nullptr,nullptr);
         dc->HSGetShader(&hs,nullptr,nullptr);
         dc->DSGetShader(&ds,nullptr,nullptr);
@@ -46,7 +50,10 @@ struct HostState {
         if(all){
             dc->IASetInputLayout(layout.Get());
             dc->IASetVertexBuffers(0,1,buffer.GetAddressOf(),&stride,&offset);
+            dc->PSSetConstantBuffers(13,1,constants.GetAddressOf());
+            dc->PSSetSamplers(15,1,sampler.GetAddressOf());
         }
+        else dc->VSSetConstantBuffers(13,1,constants.GetAddressOf());
         dc->VSSetShader(vs.Get(),nullptr,0);
         if(hs)dc->HSSetShader(hs.Get(),nullptr,0);
         if(ds)dc->DSSetShader(ds.Get(),nullptr,0);

@@ -25,12 +25,15 @@ place whole = 0x1bbb07
 place split = 0x1bca06
 place byScript = 0x27a359
 check 0x1f8cd0, 0x29bad0
+sure check 0x1f93c0 // adds a Letter
 struct Canvas;
+struct Letter;
 struct Text
     BYTE font = 0x58 in 0x1f9bf0
     void* ownFont = 0x118 in 0x1f8cd0
     int length = 0x1bc in 0x1f7fd0
     void* image = 0x3a0 in 0x1f9600#1
+    std::vector<Letter> letters = 0x3e8 in 0x1f93c0 // where each one is, for a text that is split into them
     BYTE strike = 0x410 in 0x1f7d80
 struct Drawing
     ID2D1Factory* factory = 0x158 in 0x29bad0 0x29ce30
