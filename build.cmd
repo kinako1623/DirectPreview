@@ -26,7 +26,7 @@ rem and do not get the folders of the others, so core cannot use them. The featu
 set "CL=/nologo /MP /std:c++20 /MT /O2 /utf-8 /EHsc /W4 /wd4828 %same% %bench% /DNOMINMAX /DUNICODE /D_UNICODE /I. /I..\src\core /I..\src\avihook /I..\src\avihook\image /I..\third_party\minhook\include"
 cl /c ..\src\avihook\image\pe.cpp ..\src\avihook\image\pattern.cpp || exit /b 1
 lib /nologo /Brepro /out:avihook.lib pe.obj pattern.obj minhook\*.obj || exit /b 1
-cl ..\tests\tests.cpp d3d11.lib d2d1.lib dwrite.lib user32.lib avihook.lib /Fe:tests.exe || exit /b 1
+cl ..\tests\tests.cpp d3d11.lib d2d1.lib dwrite.lib user32.lib gdi32.lib avihook.lib /Fe:tests.exe || exit /b 1
 .\tests.exe || exit /b 1
 set "CL=%CL% /I..\src\host /I..\third_party\aviutl2_sdk"
 set "f=..\src\features"

@@ -1518,6 +1518,15 @@ void testTeardown(ID3D11Device* dev){
         const auto child=screen.child;
         // It shows only with present(), which the next picture calls if nobody has.
         assert(screen.waits && !(GetWindowLongW(child,GWL_STYLE)&WS_VISIBLE) && !play->queue.find(&key));
+        // It must not paint a background of its own, which would flash up before the picture.
+        const auto memory=CreateCompatibleDC(nullptr);
+        const auto bitmap=CreateBitmap(4,4,1,32,nullptr);
+        const auto before=SelectObject(memory,bitmap);
+        SetPixel(memory,1,1,RGB(1,2,3));
+        SendMessageW(child,WM_ERASEBKGND,WPARAM(memory),0);
+        SendMessageW(child,WM_PRINTCLIENT,WPARAM(memory),PRF_CLIENT|PRF_ERASEBKGND);
+        assert(GetPixel(memory,1,1)==RGB(1,2,3));
+        SelectObject(memory,before);DeleteObject(bitmap);DeleteDC(memory);
         screen.finished.wait();
         assert(screen.finished.passed() && screen.present() && !screen.waits && GetWindowLongW(child,GWL_STYLE)&WS_VISIBLE);
         for(int i=0;i<3;i++){
@@ -1525,6 +1534,25 @@ void testTeardown(ID3D11Device* dev){
             assert(screen.draw(play->queue,*play->queue.find(&key),parent,{0,0,320-i*20,240},{0,0,320-i*20,240}) && screen.waits);
         }
         assert(screen.bounds.w==300); // the second one, not yet the third
+        // One without room in the queue comes from the memory of the CPU, into the same window and without hiding it.
+        std::vector<UINT> pixels(330*240); // rows with room at their end
+        for(UINT i=0;i<pixels.size();i++)pixels[i]=0xff000000|i;
+        assert(screen.draw(play->queue,pixels.data(),330*4,320,240,parent,{0,0,320,240}) && screen.waits && screen.finished.passed());
+        assert(screen.child==child && screen.bounds.w==280 && GetWindowLongW(child,GWL_STYLE)&WS_VISIBLE); // the third one came first
+        {
+            ComPtr<ID3D11Resource> back;
+            ComPtr<ID3D11Texture2D> stage;
+            auto t=d;
+            t.Usage=D3D11_USAGE_STAGING;t.BindFlags=0;t.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+            screen.target->GetResource(&back);
+            assert(SUCCEEDED(play->queue.dst->CreateTexture2D(&t,nullptr,&stage)));
+            play->queue.screen->CopyResource(stage.Get(),back.Get());
+            D3D11_MAPPED_SUBRESOURCE m{};
+            assert(SUCCEEDED(play->queue.screen->Map(stage.Get(),0,D3D11_MAP_READ,0,&m)));
+            for(UINT y=0;y<240;y++)assert(!memcmp(pixels.data()+330*y,static_cast<BYTE*>(m.pData)+m.RowPitch*y,320*4));
+            play->queue.screen->Unmap(stage.Get(),0);
+        }
+        assert(screen.present() && screen.child==child && screen.bounds.w==320);
         ComPtr<ID3D11Device> own=play->queue.dst;
         const auto end=[&]{play.emplace();};
         if(elsewhere)std::thread(end).join();else end();

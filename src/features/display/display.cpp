@@ -328,12 +328,20 @@ uintptr_t displayFrame(Panel* target,Shown* image) {
                 if(!screen.waits){drawFailures=0;++stats.presented;}
             }
         }
+        // The host has read this one back, mostly because the queue was full. Show it in the same window: without the window the
+        // picture that the host has shown last comes to light until it draws this one.
+        else if(ready && direct && !failure && screen.child && matchesPicture(image,queue.width,queue.height)){
+            const auto& p=shownPicture(image);
+            if(screen.waits)showLate();
+            shown=screen.draw(queue,p.data(),p.stride(),p.w(),p.h(),seen.layout.window,preview::fit(seen.layout.box,p.w(),p.h())) && screen.present();
+            if(shown)++stats.presented;
+        }
         if(!ready || failure)queue.dropFree();
         // After a single missed frame keep the previous picture instead of uncovering the host's old one.
         if(!shown && screen.child && !(queued && ready && !failure))screen.hide();
     }
     uintptr_t ret=0;
-    if(fallback.staging || !queued)ret=original::displayFrame(target,image);
+    if(fallback.staging || !(queued || shown))ret=original::displayFrame(target,image);
     BENCH(preview::timeline.add("show_end",number,shown);)
     if(watching && (!queued || shown || fallback.staging)){
         std::lock_guard lock(gate);

@@ -269,6 +269,8 @@ struct Screen {
     bool waits=false; // whether there is one
     ComPtr<IDXGISwapChain1> chain;
     ComPtr<ID3D11RenderTargetView> target;
+    ComPtr<ID3D11Texture2D> copied; // from the memory of the CPU
+    LastView copiedView;
     Blit blit;
     ~Screen(){if(child)close();} // the empty one that close() assigns has no window
     void hide(){
@@ -291,7 +293,12 @@ struct Screen {
         if(FAILED(dev->QueryInterface(IID_PPV_ARGS(&dx)))||FAILED(dx->GetAdapter(&adapter))||
            FAILED(adapter->GetParent(IID_PPV_ARGS(&factory))))return false;
         if(!blit.init(dev))return false;
-        child=CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_TRANSPARENT,L"STATIC",L"",
+        // Without a brush. A window that paints its background shows that until the picture is there, and a STATIC one is nearly white.
+        static constexpr wchar_t type[]=L"DirectPreviewScreen";
+        WNDCLASSW c{};
+        c.lpfnWndProc=DefWindowProcW;c.hInstance=GetModuleHandleW(nullptr);c.lpszClassName=type;
+        RegisterClassW(&c); // fails from the second time on, which is fine
+        child=CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_TRANSPARENT,type,L"",
             WS_CHILD|WS_DISABLED|WS_CLIPSIBLINGS, r.x,r.y,r.w,r.h,parent,nullptr,GetModuleHandleW(nullptr),nullptr);
         if(!child)return false;
         DXGI_SWAP_CHAIN_DESC1 d{};
@@ -303,8 +310,8 @@ struct Screen {
         width=r.w;height=r.h;
         return true;
     }
-    // Draws it to the window. Call present() when the GPU has finished it, because Present() keeps the thread until then.
-    bool draw(Queue& q,Frame& f,HWND parent,Rect r,Rect area) {
+    // Makes the window and its target ready for a picture of this size.
+    bool prepare(Queue& q,HWND parent,Rect r) {
         if(waits && !present())return false;
         auto dc=q.screen.Get();
         if(!chain){
@@ -323,6 +330,12 @@ struct Screen {
             if(FAILED(chain->GetBuffer(0,IID_PPV_ARGS(&back))) ||
                FAILED(q.dst->CreateRenderTargetView(back.Get(),nullptr,&target)))return false;
         }
+        return true;
+    }
+    // Draws it to the window. Call present() when the GPU has finished it, because Present() keeps the thread until then.
+    bool draw(Queue& q,Frame& f,HWND parent,Rect r,Rect area) {
+        if(!prepare(q,parent,r))return false;
+        const auto dc=q.screen.Get();
         BENCH(timeline.add("picture_wait");)
         if(f.consumer->AcquireSync(1,50)!=S_OK)return false;
         BENCH(timeline.add("picture_ready");)
@@ -335,6 +348,24 @@ struct Screen {
         f.key=nullptr;
         place=r;
         finished={q.fence,f.pushed};
+        waits=true;
+        return true;
+    }
+    // The same for a picture in the memory of the CPU, in RGBA8.
+    bool draw(Queue& q,const void* pixels,UINT stride,UINT w,UINT h,HWND parent,Rect r) {
+        if(!prepare(q,parent,r))return false;
+        D3D11_TEXTURE2D_DESC d{};
+        if(copied)copied->GetDesc(&d);
+        if(d.Width!=w || d.Height!=h){
+            d={w,h,1,1,DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_SHADER_RESOURCE};
+            if(FAILED(q.dst->CreateTexture2D(&d,nullptr,copied.ReleaseAndGetAddressOf())))return false;
+        }
+        const auto view=copiedView.get(q.dst.Get(),copied.Get());
+        if(!view)return false;
+        q.screen->UpdateSubresource(copied.Get(),0,nullptr,pixels,stride,0);
+        blit.draw(q.screen.Get(),target.Get(),view,w,h,{0,0,r.w,r.h});
+        place=r;
+        finished={};
         waits=true;
         return true;
     }
