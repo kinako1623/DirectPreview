@@ -15,6 +15,8 @@
 // frame, although a loaded model never changes. Keep the converted vertices and the buffers the host makes from them.
 // The model is still drawn on every frame: no picture is kept.
 namespace preview {
+// How large a material is in the list of a model, by the size of the host's function that draws one. 0 if that is not known.
+constexpr size_t materialSize(size_t drawing){return drawing==1697?0x60:drawing==2577?0x68:0;} // it grew in 2.1.22
 struct ModelVertex { float position[3],uv[2],normal[3]; };
 static_assert(sizeof(ModelVertex)==32);
 

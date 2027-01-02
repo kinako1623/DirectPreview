@@ -8,7 +8,7 @@ namespace targets {
 using Build=avihook::Build<Known>;
 struct Target;
 struct Target {
-    using Members=Build::Layout<avihook::See<0x1f0c40,0x8,0>,avihook::See<0x1f0c40,0xc,0>,avihook::See<0x1f0c40,0x14,0>,avihook::See<0x1f0c40,0x20,2>>;
+    using Members=Build::Layout<avihook::See<0x1f0c40,0x8,0>,avihook::See<0x1f2b30,0x8,0>,avihook::See<0x1f0c40,0xc,0>,avihook::See<0x1f2b30,0xc,0>,avihook::See<0x1f0c40,0x14,0>,avihook::See<0x1f2b30,0x14,0>,avihook::See<0x1f0c40,0x20,2>,avihook::See<0x1f2b30,0x20,2>>;
     void*& service() const {return avihook::member<void*>(this,0);}
     UINT& w() const {return avihook::member<UINT>(this,Members::at<0x8>());}
     UINT& h() const {return avihook::member<UINT>(this,Members::at<0xc>());}
@@ -29,7 +29,7 @@ namespace pictures {
 using Build=avihook::Build<Known>;
 struct Picture;
 struct Picture {
-    using Members=Build::Layout<avihook::See<0x1e6320,0x4,2>,avihook::See<0x1e6320,0x8,0>,avihook::See<0x1e6320,0xc,0>,avihook::See<0x1e6320,0x10,1>>;
+    using Members=Build::Layout<avihook::See<0x1e6320,0x4,2>,avihook::See<0x1f4ce0,0x4,0>,avihook::See<0x1e6320,0x8,0>,avihook::See<0x1f4ce0,0x8,0>,avihook::See<0x1e6320,0xc,1>,avihook::See<0x1f4ce0,0xc,0>,avihook::See<0x1e6320,0x10,1>,avihook::See<0x1f4ce0,0x10,0>>;
     UINT& w() const {return avihook::member<UINT>(this,0);}
     UINT& h() const {return avihook::member<UINT>(this,Members::at<0x4>());}
     UINT& stride() const {return avihook::member<UINT>(this,Members::at<0x8>());}
@@ -68,24 +68,17 @@ inline bool add([[maybe_unused]] avihook::Group& group,const nsb::Image& file) {
 namespace contexts {
 using Build=avihook::Build<Known>;
 struct Context;
-struct MovieObject;
 struct Context {
-    using Members=Build::Layout<avihook::See<0x12c6e0,0xc,0>,avihook::See<0x12c6e0,0x10,3>,avihook::See<0x12c6e0,0x40,2>,avihook::See<0x12c6e0,0x50,0>,avihook::See<0x136ca0,0x118,1>,avihook::See<0x294300,0x118,0>>;
+    using Members=Build::Layout<avihook::See<0x294300,0xc,1>,avihook::See<0x2945e0,0xc,1>,avihook::See<0x12c6e0,0xc,0>,avihook::See<0x294300,0x10,1>,avihook::See<0x2945e0,0x10,2>,avihook::See<0x12c6e0,0x10,3>,avihook::See<0x294300,0x40,1>,avihook::See<0x2945e0,0x40,1>,avihook::See<0x12c6e0,0x40,2>,avihook::See<0x294300,0x50,1>,avihook::See<0x2945e0,0x50,1>,avihook::See<0x12c6e0,0x50,0>,avihook::See<0x136ca0,0x118,1>,avihook::See<0x294300,0x118,0>>;
     int& frame() const {return avihook::member<int>(this,Members::at<0xc>());}
     double& time() const {return avihook::member<double>(this,Members::at<0x10>());}
     uint64_t& rendering() const {return avihook::member<uint64_t>(this,Members::at<0x30>());}
-    MovieObject*& object() const {return avihook::member<MovieObject*>(this,Members::at<0x40>());}
+    void*& object() const {return avihook::member<void*>(this,Members::at<0x40>());}
     BYTE& section() const {return avihook::member<BYTE>(this,Members::at<0x50>());}
     void*& shape() const {return avihook::member<void*>(this,Members::at<0x118>());}
 };
-struct MovieObject {
-    using Members=Build::Layout<avihook::See<0x1c1690,0x54,0>>;
-    int& last() const {return avihook::member<int>(this,Members::at<0x54>());}
-};
 inline bool hasAll([[maybe_unused]] const nsb::Image& file) {
-    return Build::ready(file,{0x12c6e0})
-        && Context::Members::sound()
-        && MovieObject::Members::sound();
+    return Context::Members::sound();
 }
 inline bool added=false;
 inline bool add([[maybe_unused]] avihook::Group& group,const nsb::Image& file) {
@@ -98,7 +91,7 @@ using Build=avihook::Build<Known>;
 struct Service;
 struct FigureBuffer;
 struct Service {
-    using Members=Build::Layout<avihook::See<0x1f2b30,0x110,0>,avihook::See<0x1ebc40,0x120,0>,avihook::See<0x1f2b30,0x138,0>>;
+    using Members=Build::Layout<avihook::See<0x1f2b30,0x110,0>,avihook::See<0x1d9170,0x110,0>,avihook::See<0x1ebc40,0x120,0>,avihook::See<0x1d9170,0x120,0>,avihook::See<0x1f2b30,0x138,0>,avihook::See<0x1f4780,0x138,0>>;
     ID3D11DeviceContext*& context() const {return avihook::member<ID3D11DeviceContext*>(this,Members::at<0x110>());}
     ID2D1DeviceContext*& canvas() const {return avihook::member<ID2D1DeviceContext*>(this,Members::at<0x120>());}
     UINT& format() const {return avihook::member<UINT>(this,Members::at<0x138>());}
@@ -121,7 +114,7 @@ inline constexpr Build::Call<0x1f4700,void(FigureBuffer* b)> endFigureBuffer;
 inline constexpr Build::Call<0x2eb490,void(void* at, size_t size)> freeSized;
 inline Service*& service(){return avihook::member<Service*>(Build::at<0x5c2918>(),0);}
 inline bool hasAll([[maybe_unused]] const nsb::Image& file) {
-    return Build::ready(file,{0x5c2918,0x2eb4c4,0x1f4850,0x1f4700,0x2eb490,0x1f2b30})
+    return Build::ready(file,{0x5c2918,0x2eb4c4,0x1f4850,0x1f4700,0x2eb490})
         && Service::Members::sound()
         && FigureBuffer::Members::sound();
 }

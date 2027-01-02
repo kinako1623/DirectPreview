@@ -7,6 +7,7 @@
 //   uvx --with numpy --with pefile --with capstone python tools/resolve.py src/host/addresses.h src/host/*.hooks
 //       src/features/*/*.hooks --versions FOLDER --rewritten 0x1e7090 --tolerant
 // --tolerant lets the plugin use functions that are only similar to the known ones.
+// For a new build of AviUtl2 run tools/newhost.py, put the build into FOLDER, and run resolve.py again.
 namespace host {
 using Build=avihook::Build<Known>;
 }

@@ -56,7 +56,7 @@ int applyChecks(HWND w){
         eachSetting([&](auto& s){s.chosen=IsDlgButtonChecked(w,s.id)!=0;});
         applyOptions();
     }
-    if(guessAgain)setNote(gaveUp,nullptr);
+    if(guessAgain)for(const auto key:{gaveUp,refusals,suspects})setNote(key,nullptr);
     bool saved=saveSettings();
     if(!scenesOff())saved=scene::saveCacheLimit(limit) && saved;
     saved=buffers::saveRoomLimit(room.value_or(0)) && saved;

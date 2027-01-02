@@ -65,7 +65,9 @@ part movies : contexts
 hook uint64_t preloadMovie(Movie* movie, Context* context, uint64_t c, uint64_t d) = 0x1b9570
 call UINT movieSize(Movie* movie) = 0x1b9930
 call void makeSection(BYTE* section, MovieObject* object, int frame, double time) = 0x2913b0
-check 0x22ad0, 0x1c1690
+check 0x22ad0
+struct MovieObject
+    int last = 0x54 in 0x1c1690 0x1c18a0
 struct Movie
     Pictures* pictures = 0xc0 in 0x1b9570
 struct Pictures

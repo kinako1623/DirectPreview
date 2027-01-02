@@ -190,6 +190,12 @@ private:
 
 public:
     bool empty() const {return items.empty();}
+    // The functions that are hooked and ours in their place, in the order in which they were added.
+    std::vector<std::pair<const void*,const void*>> hooked() const {
+        std::vector<std::pair<const void*,const void*>> all;
+        for(const auto& item:items) all.emplace_back(item.target,item.replacement);
+        return all;
+    }
     void enable() {
         if(active || items.empty()) throw std::logic_error("No pending group");
         try {

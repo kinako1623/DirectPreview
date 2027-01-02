@@ -8,7 +8,7 @@
 #include "log.h"
 #include "playback.h"
 #include <mutex>
-#define PREVIEW_VERSION L"1.0.2"
+#define PREVIEW_VERSION L"1.0.3"
 namespace fs=std::filesystem;
 struct Result { display::Ended shown; drawing::Counts drawn; }; // of one playback
 inline avihook::Group* hooks{};

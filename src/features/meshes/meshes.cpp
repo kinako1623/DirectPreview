@@ -48,7 +48,7 @@ namespace models {
 // The host prepares the vertices of a model file again for every draw. See models.h.
 preview::Models files;
 std::atomic<bool> keepModels{true},modelsRight{true};
-size_t materialSize=0; // it grew by 8 bytes in 2.1.22
+size_t materialSize=0;
 thread_local std::weak_ptr<void> loadedModel;
 struct ModelDraw { std::shared_ptr<preview::Model> model; size_t at=0; bool real=false; };
 thread_local ModelDraw* modelDraw=nullptr;
@@ -87,10 +87,7 @@ void output(Context* context,void* target,void* picture){
 }
 bool install(avihook::Group& group,const nsb::Image& disk){
     DWORD64 base{};
-    if(const auto f=RtlLookupFunctionEntry(DWORD64(drawCode()),&base,nullptr)){
-        const auto size=f->EndAddress-f->BeginAddress;
-        materialSize=size==1697?0x60:size==2577?0x68:0;
-    }
+    if(const auto f=RtlLookupFunctionEntry(DWORD64(drawCode()),&base,nullptr))materialSize=preview::materialSize(f->EndAddress-f->BeginAddress);
     return materialSize && add(group,disk);
 }
 Setting settings[]{{IDC_MODELS,L"Models",{{"models",&keepModels}},[]{return added && modelsRight;}}};

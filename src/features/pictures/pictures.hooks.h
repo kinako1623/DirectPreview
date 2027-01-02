@@ -205,9 +205,14 @@ inline bool add([[maybe_unused]] avihook::Group& group,const nsb::Image& file) {
 namespace movies {
 using namespace contexts;
 using Build=avihook::Build<Known>;
+struct MovieObject;
 struct Movie;
 struct Pictures;
 struct Cache;
+struct MovieObject {
+    using Members=Build::Layout<avihook::See<0x1c1690,0x54,0>,avihook::See<0x1c18a0,0x54,0>>;
+    int& last() const {return avihook::member<int>(this,Members::at<0x54>());}
+};
 struct Movie {
     using Members=Build::Layout<avihook::See<0x1b9570,0xc0,0>>;
     Pictures*& pictures() const {return avihook::member<Pictures*>(this,Members::at<0xc0>());}
@@ -225,7 +230,8 @@ inline constexpr Build::Call<0x1b9930,UINT(Movie* movie)> movieSize;
 inline constexpr Build::Call<0x2913b0,void(BYTE* section, MovieObject* object, int frame, double time)> makeSection;
 inline bool hasAll([[maybe_unused]] const nsb::Image& file) {
     return contexts::hasAll(file)
-        && Build::ready(file,{0x1b9570,0x1b9930,0x2913b0,0x22ad0,0x1c1690})
+        && Build::ready(file,{0x1b9570,0x1b9930,0x2913b0,0x22ad0})
+        && MovieObject::Members::sound()
         && Movie::Members::sound()
         && Pictures::Members::sound();
 }

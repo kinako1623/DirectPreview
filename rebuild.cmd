@@ -7,6 +7,6 @@ set "out=%~f1"
 if exist "%out%" echo "%out%" already exists.& exit /b 1
 cd /d "%~dp0"
 git clone -q -c core.autocrlf=false "%~dp0." "%out%" || exit /b 1
-if not defined AVIHOOK_VERSIONS set "AVIHOOK_VERSIONS=%~dp0..\AviHook\versions"
+if not defined AVIHOOK_VERSIONS if exist "%~dp0..\AviHook\versions" set "AVIHOOK_VERSIONS=%~dp0..\AviHook\versions"
 call "%out%\build.cmd" || exit /b 1
 certutil -hashfile "%out%\build\DirectPreview.aux2" SHA256

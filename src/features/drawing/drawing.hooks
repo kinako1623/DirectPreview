@@ -24,7 +24,7 @@ place asksForPath = 0x1f8da6
 place whole = 0x1bbb07
 place split = 0x1bca06
 place byScript = 0x27a359
-check 0x1f8cd0, 0x29bad0
+check 0x1f8cd0
 sure check 0x1f93c0 // adds a Letter
 struct Canvas;
 struct Letter;
@@ -36,7 +36,7 @@ struct Text
     std::vector<Letter> letters = 0x3e8 in 0x1f93c0 // where each one is, for a text that is split into them
     BYTE strike = 0x410 in 0x1f7d80
 struct Drawing
-    ID2D1Factory* factory = 0x158 in 0x29bad0 0x29ce30
+    ID2D1Factory* factory = 0x158 in 0x1f7fd0 0x1f8cd0
 
 part patterns
 hook Regex* buildRegex(Regex* out, const wchar_t* pattern) = 0x13570

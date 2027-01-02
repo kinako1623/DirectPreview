@@ -39,6 +39,7 @@ Fill fillEdge(Curve c) {
     Fill o;
     float2 s,e;
     bool there=edge(c,s,e);
+    s.y=round(s.y*1024)/1024;e.y=round(e.y*1024)/1024; // as in figures.hlsl: nothing is left in the mask beside a glyph
     float2 d=e-s,t=d.y>0?s:e;
     float slope=d.x/d.y,sgn=d.y>0?1:-1;
     // Even an upright edge leans by 1/1024, so that dividing by the slope is safe.

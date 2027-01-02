@@ -361,8 +361,19 @@ void begin(){
     if(play->stats.requests)play.emplace();
 }
 void turn(bool playing,bool){
-    if(playing)return;
+    static bool before=false; // the calls never overlap
+    const bool again=std::exchange(before,playing) && playing;
     std::lock_guard lock(gate);
+    if(playing){
+        // An end and a start told at once. Without the hooks of the player begin() has not been called. The first pictures are
+        // in the queue already and stay, but what the old playback has counted is not for this one.
+        if(again && !player::added){
+            play->stats={};
+            play->layoutKnown=false;
+            play->failure=play->sendFailures=play->drawFailures=0;
+        }
+        return;
+    }
     ended={};
     // The next one may have begun by now. Then begin() has ended the old one, and the pictures of this one must stay.
     if(player::added && editor->get_edit_state()==EDIT_HANDLE::EDIT_STATE_PLAY)return;

@@ -55,7 +55,7 @@ struct Text {
     BYTE& strike() const {return avihook::member<BYTE>(this,Members::at<0x410>());}
 };
 struct Drawing {
-    using Members=Build::Layout<avihook::See<0x29bad0,0x158,0>,avihook::See<0x29ce30,0x158,0>>;
+    using Members=Build::Layout<avihook::See<0x1f7fd0,0x158,0>,avihook::See<0x1f8cd0,0x158,0>>;
     ID2D1Factory*& factory() const {return avihook::member<ID2D1Factory*>(this,Members::at<0x158>());}
 };
 // The host calls these in place of its own. Write them.
@@ -83,7 +83,7 @@ inline const uint8_t* byScript(){return Build::at<0x27a359>();}
 inline Drawing*& drawingService(){return avihook::member<Drawing*>(Build::at<0x5c2808>(),0);}
 inline bool hasAll([[maybe_unused]] const nsb::Image& file) {
     return gpu::hasAll(file)
-        && Build::ready(file,{0x1f7fd0,0x1ebe20,0x1f9bf0,0x1f9600,0x1f8100,0x1ebc40,0x1feee0,0x5c2808,0x1f8da6,0x1bbb07,0x1bca06,0x27a359,0x1f8cd0,0x29bad0})
+        && Build::ready(file,{0x1f7fd0,0x1ebe20,0x1f9bf0,0x1f9600,0x1f8100,0x1ebc40,0x1feee0,0x5c2808,0x1f8da6,0x1bbb07,0x1bca06,0x27a359,0x1f8cd0})
         && Build::ready(file,{0x1f7d80,0x1f93c0},avihook::Match::loose)
         && Text::Members::sound()
         && Drawing::Members::sound();

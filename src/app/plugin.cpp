@@ -12,12 +12,7 @@ std::span<const Feature* const> features(){
 namespace {
 // Tells what an update of AviUtl2 has changed, for a report from somebody whose version we have not seen.
 void logChanges(){
-    const auto list=[](avihook::Match how){
-        std::wstring text;
-        wchar_t name[16];
-        for(const auto function:host::Build::functions(how)){swprintf_s(name,L" %#x",function);text+=name;}
-        return text;
-    };
+    const auto list=[](avihook::Match how){return named(host::Build::functions(how));};
     const auto moved=list(avihook::Match::loose),guessed=list(avihook::Match::similar),missing=list(avihook::Match::none);
     if(!moved.empty())host::log(L"構造体が変わったため位置を読み直した関数%ls",moved.c_str());
     if(!guessed.empty())host::log(L"寛容モードで、近いものを使った関数%ls",guessed.c_str());
@@ -26,13 +21,32 @@ void logChanges(){
 bool install() try {
     const auto disk=nsb::Image::fromFile(hostFile().c_str());
     if(!disk)return false;
-    host::Build::find(*disk,noGuesses);
+    host::Build::find(*disk,noGuesses,notAgain);
+    if(!markGuesses(true)){ // a wrong one would end every run in the same way
+        host::log(L"異常終了を記録できないため、近い関数を使いません");
+        host::Build::find(*disk,true);
+    }
     logChanges();
-    markGuesses(true);
     // Each part is left out if the host has changed in a place that it uses or another plugin has patched it there. The
     // others go on without it.
     auto g=std::make_unique<avihook::Group>();
-    for(const auto part:features())if(part->add)part->add(*g,*disk);
+    for(const auto part:features())if(part->add){
+        const auto before=g->hooked().size();
+        host::Build::guessesUsed();
+        part->add(*g,*disk);
+        if(const auto guesses=host::Build::guessesUsed();!guesses.empty()){
+            Guesser feature{{},named(guesses)};
+            const auto now=g->hooked();
+            for(auto i=before;i<now.size();i++){
+                const auto [theirs,ours]=now[i];
+                feature.at.push_back(ours);
+                // A hook that ends with a jump to this one is not on the stack any more.
+                for(const auto name:guesses)if(host::Build::body(name).data()==theirs)guessers.push_back({{theirs},named({name})});
+            }
+            guessers.push_back(std::move(feature));
+        }
+    }
+    if(firstHere && !guessers.empty())faultHandler=AddVectoredExceptionHandler(0,onFault);
     if(!g->empty())g->enable();
     hooks=g.release();
     BENCH(measure::prepare();)
@@ -88,6 +102,6 @@ EXTERN_C __declspec(dllexport) void RegisterPlugin(HOST_APP_TABLE* host){
     host->register_config_menu(L"DirectPreview",openSettings);
 }
 EXTERN_C __declspec(dllexport) void UninitializePlugin(){
+    uninstall(); // which calls functions of the host
     markGuesses(false);
-    uninstall();
 }

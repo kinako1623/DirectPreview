@@ -1,22 +1,23 @@
-// Structures of the host that several parts read.
+// Structures of the host that several parts read. Name two functions for a member, or one that every part with this structure
+// hooks or calls anyway: then no update can take the parts away by changing a function that only tells where a member is.
 #include <d3d11.h>
 #include <d2d1_1.h>
 part targets
 struct Target // what the host draws a frame to
     void* service = 0x0
-    UINT w = 0x8 in 0x1f0c40
-    UINT h = 0xc in 0x1f0c40
+    UINT w = 0x8 in 0x1f0c40 0x1f2b30
+    UINT h = 0xc in 0x1f0c40 0x1f2b30
     UINT format = 0x10
-    UINT samples = 0x14 in 0x1f0c40
-    ID3D11Texture2D* texture = 0x20 in 0x1f0c40#2
+    UINT samples = 0x14 in 0x1f0c40 0x1f2b30
+    ID3D11Texture2D* texture = 0x20 in 0x1f0c40#2 0x1f2b30#2
 
 part pictures
 struct Picture // decoded, in memory
     UINT w = 0x0
-    UINT h = 0x4 in 0x1e6320#2
-    UINT stride = 0x8 in 0x1e6320
-    UINT format = 0xc in 0x1e6320
-    void* data = 0x10 in 0x1e6320#1 // the start of a Memory
+    UINT h = 0x4 in 0x1e6320#2 0x1f4ce0
+    UINT stride = 0x8 in 0x1e6320 0x1f4ce0
+    UINT format = 0xc in 0x1e6320#1 0x1f4ce0
+    void* data = 0x10 in 0x1e6320#1 0x1f4ce0 // the start of a Memory
 
 part memories
 call void resize(Memory* memory, UINT bytes) = 0x2b300
@@ -26,16 +27,13 @@ struct Memory
     UINT used = 0xc in 0x2b300
 
 part contexts
-check 0x12c6e0
 struct Context // what a filter draws with
-    int frame = 0xc in 0x12c6e0
-    double time = 0x10 in 0x12c6e0#3
+    int frame = 0xc in 0x294300#1 0x2945e0#1 0x12c6e0
+    double time = 0x10 in 0x294300#1 0x2945e0#2 0x12c6e0#3
     uint64_t rendering = 0x30
-    MovieObject* object = 0x40 in 0x12c6e0#2
-    BYTE section = 0x50 in 0x12c6e0
+    void* object = 0x40 in 0x294300#1 0x2945e0#1 0x12c6e0#2
+    BYTE section = 0x50 in 0x294300#1 0x2945e0#1 0x12c6e0
     void* shape = 0x118 in 0x136ca0#1 0x294300
-struct MovieObject
-    int last = 0x54 in 0x1c1690
 
 part gpu
 data Service* service = 0x5c2918
@@ -43,11 +41,10 @@ call void* alloc(size_t size) = 0x2eb4c4
 call FigureBuffer* makeFigureBuffer(void* at, UINT w, UINT h, UINT format) = 0x1f4850
 call void endFigureBuffer(FigureBuffer* b) = 0x1f4700
 call void freeSized(void* at, size_t size) = 0x2eb490
-check 0x1f2b30
 struct Service
-    ID3D11DeviceContext* context = 0x110 in 0x1f2b30
-    ID2D1DeviceContext* canvas = 0x120 in 0x1ebc40
-    UINT format = 0x138 in 0x1f2b30
+    ID3D11DeviceContext* context = 0x110 in 0x1f2b30 0x1d9170
+    ID2D1DeviceContext* canvas = 0x120 in 0x1ebc40 0x1d9170
+    UINT format = 0x138 in 0x1f2b30 0x1f4780
 struct FigureBuffer
     void* service = 0x20 in 0x1f4850
     UINT w = 0x28 in 0x1f4850

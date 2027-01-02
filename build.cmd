@@ -32,4 +32,4 @@ set "CL=%CL% /I..\src\host /I..\third_party\aviutl2_sdk"
 set "f=..\src\features"
 cl /c %f%\display\display.cpp %f%\drawing\drawing.cpp %f%\pictures\pictures.cpp %f%\pictures\scene.cpp %f%\meshes\meshes.cpp %f%\scripts\scripts.cpp || exit /b 1
 rc /nologo /i %f% /fo settings.res ..\src\app\settings.rc || exit /b 1
-cl /LD /I%f% ..\src\app\plugin.cpp display.obj drawing.obj pictures.obj scene.obj meshes.obj scripts.obj settings.res avihook.lib user32.lib d3d11.lib /link /Brepro /OUT:DirectPreview.aux2 || exit /b 1
+cl /LD /I%f% ..\src\app\plugin.cpp display.obj drawing.obj pictures.obj scene.obj meshes.obj scripts.obj settings.res avihook.lib user32.lib advapi32.lib d3d11.lib /link /Brepro /OUT:DirectPreview.aux2 || exit /b 1

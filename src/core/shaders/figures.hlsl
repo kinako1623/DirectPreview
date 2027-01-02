@@ -35,7 +35,7 @@ Curve curve(Piece c) {
     return o;
 }
 float2 along(Curve c,float t) { return mad(mad(mad(c.c3,t,3*c.d0),t,3*c.e),t,c.p0); }
-// How many straight edges stay within 1/16 pixel of the curve, or of one that bends more. FigurePainter::parts() has to find
+// How many straight edges stay within 1/16 pixel of the curve, or of one that bends more. FigurePainter::paint() has to find
 // the same.
 float parts(float bend,float more) { return max(ceil(sqrt(sqrt(144*more*more*bend))),1); }
 // A pixel whose center is this far from a line of the direction d still touches it. The 1/32 is for the rounding of the corners,
@@ -47,6 +47,8 @@ float reach(float2 d) { return (.5+1./32)*(abs(d.x)+abs(d.y)); }
 // With an empty one, what is to the right of an edge that goes down or up is added, and what is to the right of the others
 // taken away. Only what is between an edge and a pixel column through the middle of the figure, how.x, is filled: right of
 // it all of the height is taken away again. A closed figure adds up to the same.
+// The edges end at whole 1/1024 of a row. The 16 bits of the texture hold these to the last digit, so that in an opaque figure
+// what the edges of a row add up to beside them is all or nothing.
 struct Edge {
     float4 pos : SV_Position;
     nointerpolation float4 color : COLOR; // times the sign
@@ -59,7 +61,9 @@ Edge edge(bool full,uint instance,uint id) {
     Piece c=piece(instance,id);
     Curve f=curve(c);
     float n=parts(f.bend,1),i=c.i,j=i+1,r=1/n;
-    float2 s=along(f,i*r),e=j<n?along(f,j*r):c.b.zw,d=e-s,t=d.y>0?s:e;
+    float2 s=along(f,i*r),e=j<n?along(f,j*r):c.b.zw;
+    s.y=round(s.y*1024)/1024;e.y=round(e.y*1024)/1024;
+    float2 d=e-s,t=d.y>0?s:e;
     float left=min(s.x,e.x),right=max(s.x,e.x),bottom=max(s.y,e.y),slope=d.x/d.y;
     bool down=d.y*how.y>0;
     float2 p;

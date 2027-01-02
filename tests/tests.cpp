@@ -517,6 +517,7 @@ void testFigures(ID3D11Device* dev){
         D3D11_MAPPED_SUBRESOURCE m{};
         assert(SUCCEEDED(dc->Map(stage.Get(),0,D3D11_MAP_READ,0,&m)));
         double most=0;
+        const auto empty=[&](int x,int y){return want[size_t(std::clamp(y,0,int(h)-1))*w+std::clamp(x,0,int(w)-1)]<1e-9;};
         for(UINT y=0;y<h;y++)for(UINT x=0;x<w;x++){
             DirectX::PackedVector::XMHALF4 pixel;
             memcpy(&pixel,static_cast<BYTE*>(m.pData)+y*m.RowPitch+x*8,8);
@@ -525,6 +526,8 @@ void testFigures(ID3D11Device* dev){
             const double c=want[size_t(y)*w+x];
             const double apart=std::max({std::abs(got.x-c*.125)*8,std::abs(got.y-c*.5)*2,std::abs(got.z-c*.25)*4,std::abs(got.w-c*.5)*2});
             most=std::isfinite(got.x+got.y+got.z+got.w)?std::max(most,apart):INFINITY;
+            // Away from the outline nothing may be left: the host's outline effect adds it up over thousands of pixels.
+            if(!half && empty(x,y) && empty(x-2,y) && empty(x+2,y) && empty(x,y-2) && empty(x,y+2))assert(got.w==0);
         }
         dc->Unmap(stage.Get(),0);
         return most;
@@ -763,6 +766,7 @@ void testTexts(ID3D11Device* dev){
     double area=0;
     for(size_t i=3;i<px.size();i+=4)area+=px[i]*2;
     assert(std::abs(area-3.14159265*20.3*20.3)<4);
+    for(UINT y=0;y<size;y++)for(UINT x=0;x<size;x++)if(std::hypot(x+.5-32,y+.5-32)>22.3)assert(px[(y*size+x)*4+3]==0); // as in testFigures()
     // Curves as large as the mask have all of their edges: a window of 64 pixels in eight places of a circle.
     GlyphOutline large;
     large.sink.BeginFigure({900,0},D2D1_FIGURE_BEGIN_FILLED);
@@ -1232,6 +1236,37 @@ template<int phase>void testGuesses(const nsb::Image& image,int& right,int& lost
     };
     same(Layout<See<0x28ba70,0x4a8>,See<0x28ba70,0x4e0>>{},typename Guess::template Layout<See<0x28ba70,0x4a8>,See<0x28ba70,0x4e0>>{});
 }
+constexpr std::pair<const char*,bool(*)(const nsb::Image&)> parts[]{{"display",display::hasAll},{"player",player::hasAll},
+    {"shapes",shapes::hasAll},{"texts",texts::hasAll},{"patterns",patterns::hasAll},{"tags",tags::hasAll},{"blending",blending::hasAll},
+    {"buffers",buffers::hasAll},{"sizes",sizes::hasAll},{"lending",lending::hasAll},{"shaders",shaders::hasAll},{"movies",movies::hasAll},
+    {"reads",reads::hasAll},{"blocks",blocks::hasAll},{"stills",stills::hasAll},{"vertices",vertices::hasAll},{"models",[](const nsb::Image& host){
+        if(!models::hasAll(host))return false;
+        for(const auto& f:avihook::functions(host))if(f.BeginAddress==host::Build::rva(0x1e7090))return materialSize(f.EndAddress-f.BeginAddress)!=0; // as in models::install()
+        return false;
+    }},{"scene",scene::hasAll}};
+// For newhost.py: what works with a build. 0 if everything does, 1 if similar functions are needed for that, 2 if it does not.
+int report(const wchar_t* file){
+    using Build=host::Build;
+    const auto image=nsb::Image::fromFile(file);
+    if(!image || image->size()>sizeof running)return puts("not a build of AviUtl2"),3;
+    memcpy(running,image->at(0),image->size());
+    int worst=0;
+    for(const bool strict:{true,false}){
+        Build::find(*image,strict);
+        std::string missing;
+        for(const auto& [name,all]:parts)if(!all(*image))missing+=std::string(" ")+name;
+        printf("%s: %s%s\n",strict?"functions that are the same":"with similar functions",missing.empty()?"everything works":"does not work:",missing.c_str());
+        if(!missing.empty())worst=strict?1:2;
+        else if(!strict && worst)worst=1;
+    }
+    const std::pair<const char*,avihook::Match> kinds[]{{"structure has changed",avihook::Match::loose},{"only similar",avihook::Match::similar},{"not found",avihook::Match::none}};
+    for(const auto& [what,how]:kinds)if(const auto found=Build::functions(how);!found.empty()){
+        printf("%s:",what);
+        for(const auto name:found)printf(" %#x",name);
+        puts("");
+    }
+    return worst;
+}
 // The builds kept next to AviHook: everything has to be found in the ones that are supported. Structures have grown
 // twice in them, so where their members went is known.
 void testBuilds(){
@@ -1245,6 +1280,8 @@ void testBuilds(){
     const auto n=GetEnvironmentVariableW(L"AVIHOOK_VERSIONS",given,1024);
     const fs::path versions=n && n<1024?given:L"../../AviHook/versions";
     std::error_code e;
+    if(n || fs::exists(versions,e))for(const auto version:{"2.1.21","2.1.21a","2.1.22","2.1.23","2.1.24","2.1.25"}) // as in the README
+        if(!fs::exists(versions/version/"aviutl2.exe",e)){printf("FAIL: there is no AviUtl2 %s to try\n",version);exit(1);}
     int supported=0,older=0,right=0,lost=0;
     for(auto& folder:fs::directory_iterator(versions,e)){
         const auto image=nsb::Image::fromFile((folder.path()/"aviutl2.exe").c_str());
@@ -1255,42 +1292,44 @@ void testBuilds(){
         assert(Build::functions(Match::none).empty()==(version>="2.1.21"));
         if(version<"2.1.21"){
             older++;
-            assert(Build::functions(Match::none).size()<10 && Build::rva(0x29090)); // the rest is not lost with them
+            // The rest is not lost with them. In all others that have changed it is only where members are.
+            for(const auto gone:Build::functions(Match::none))assert(gone==0x12c6e0 || gone==0x28ac60);
             if(version.starts_with("2.1.18")){
                 assert(Build::match(0x28ba70)==Match::loose);
                 assert(Player::sound() && Player::at<0x3a8>()==0x3a8 && Player::at<0x4c8>()==0x478 && Player::at<0x4e0>()==0x490);
                 (void)Mixed::at<0x400>(); // somewhere between the members that moved and those that did not
                 assert(!Mixed::sound());
             }
+            Build::find(*image);
+            assert(Build::functions(Match::none).empty()); // with guesses nothing is missing
             continue;
         }
         supported++;
         assert(image->size()<=sizeof running);
         memcpy(running,image->at(0),image->size());
-        const std::pair<const char*,bool(*)(const nsb::Image&)> parts[]{{"display",display::hasAll},{"player",player::hasAll},
-            {"shapes",shapes::hasAll},{"texts",texts::hasAll},{"patterns",patterns::hasAll},{"tags",tags::hasAll},{"blending",blending::hasAll},
-            {"buffers",buffers::hasAll},{"sizes",sizes::hasAll},{"lending",lending::hasAll},{"shaders",shaders::hasAll},{"movies",movies::hasAll},
-            {"reads",reads::hasAll},{"blocks",blocks::hasAll},{"stills",stills::hasAll},{"vertices",vertices::hasAll},{"models",models::hasAll},{"scene",scene::hasAll}};
         for(const auto& [name,all]:parts)if(!all(*image)){printf("FAIL: %s does not work with %s\n",name,version.c_str());exit(1);}
         const bool grown=version>="2.1.24";
         assert((Build::match(0x1b9570)==Match::loose)==grown && Movie::sound() && Movie::at<0xc0>()==(grown?0xd0u:0xc0u));
         assert(Player::sound() && Player::at<0x4c8>()==0x4c8);
         if(grown){
             // If a function is gone, nothing else may take its place, but for the two that are declared sure.
+            // These two stop what needs them.
             auto edited=image->copy();
-            std::vector<uint32_t> starts,sizes;
-            for(const auto& f:Known::functions){
-                starts.push_back(Build::rva(f.name));
-                const auto all=avihook::functions(*image);
-                sizes.push_back(std::find_if(all.begin(),all.end(),[&](auto& r){return r.BeginAddress==starts.back();})->EndAddress-starts.back());
-            }
-            for(size_t i=0;i<starts.size();i++){
-                const auto code=const_cast<uint8_t*>(edited.at(starts[i]));
-                memset(code,0x90,sizes[i]);
+            std::vector<std::span<const uint8_t>> bodies;
+            for(const auto& f:Known::functions)bodies.push_back(Build::body(f.name));
+            for(size_t i=0;i<bodies.size();i++){
+                const auto code=bodies[i];
+                assert(!code.empty());
+                const auto at=uint32_t(code.data()-running);
+                memset(const_cast<uint8_t*>(edited.at(at)),0x90,code.size());
                 Build::find(edited);
-                const auto name=Known::functions[i].name;
-                assert(!Build::rva(name) || name==0x1f7d80 || name==0x29b930);
-                memcpy(code,image->at(starts[i]),sizes[i]);
+                if(const auto name=Known::functions[i].name;!Build::body(name).empty()){
+                    assert(name==0x1f7d80 || name==0x29b930);
+                    memcpy(running,edited.at(0),edited.size());
+                    assert(!(name==0x1f7d80?texts::hasAll:shapes::hasAll)(edited));
+                    memcpy(running,image->at(0),image->size());
+                }
+                memcpy(const_cast<uint8_t*>(edited.at(at)),image->at(at),code.size());
             }
             Build::find(*image,true);
         }
@@ -1303,10 +1342,30 @@ void testBuilds(){
         Build::find(edited,true);
         assert(Build::functions(Match::none)==std::vector<uint32_t>{0x1b9570} && !Build::rva(0x1b9570) && !Movie::sound());
         byte(0x1b9570+0x3b)^=1;
+        // Similar enough to be used all the same, if it is not refused. Who uses it is told, and nobody does if memory holds other code.
+        byte(0x1b9570+0x60)^=1; // je
+        memcpy(running,edited.at(0),edited.size());
+        Build::find(edited);
+        Build::guessesUsed();
+        assert(Build::match(0x1b9570)==Match::similar && stills::hasAll(edited) && Build::guessesUsed().empty());
+        assert(movies::hasAll(edited) && Build::guessesUsed()==std::vector<uint32_t>{0x1b9570});
+        running[0x1b9570+0x90]^=1;
+        assert(!movies::hasAll(edited));
+        running[0x1b9570+0x90]^=1;
+        const uint32_t refused[]{0x1b9570};
+        Build::find(edited,false,refused);
+        assert(Build::functions(Match::none)==std::vector<uint32_t>{0x1b9570} && !movies::hasAll(edited));
+        byte(0x1b9570+0x60)^=1;
         byte(0x1b9570+0x3e)=0xe8;
         Build::find(edited,true);
         assert(Build::match(0x1b9570)==Match::loose && Movie::sound() && Movie::at<0xc0>()==0xe8);
         assert(Build::functions(Match::none).empty() && Build::functions(Match::loose).size()==1);
+        // How large a material is follows from the size of the function that draws a model, so an unknown one stops that part.
+        edited=image->copy();
+        for(const auto& f:avihook::functions(edited))if(f.BeginAddress==0x1e7090)const_cast<RUNTIME_FUNCTION&>(f).EndAddress--;
+        memcpy(running,edited.at(0),edited.size());
+        Build::find(edited,true);
+        for(const auto& [name,all]:parts)assert(all(edited)!=(name==std::string_view("models")));
     }
     printf("%s: %d AviUtl2 builds resolved, %d older ones in part\n",supported?"PASS":"SKIP",supported,older);
     printf("%s: %d places guessed right, %d not found, none wrong\n",supported?"PASS":"SKIP",right,lost);
@@ -1565,7 +1624,8 @@ void testTeardown(ID3D11Device* dev){
     DestroyWindow(parent);
     puts("PASS: the end of a playback takes its window and its device with it");
 }
-int main(){
+int wmain(int argc,wchar_t** argv){
+    if(argc>1)return report(argv[1]);
     testShowTime();
     testBuilds();
     testTags();

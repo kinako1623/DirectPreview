@@ -76,8 +76,8 @@ private:
 };
 
 // Draws one closed figure or a line along it over the whole of a texture. Only the pixels near the outline take work: a line
-// is drawn over an empty texture, and from a texture full of the color goes what is outside. There the rounding to 16 bits
-// can leave up to .0006 of it.
+// is drawn over an empty texture, and from a texture full of the color goes what is outside. All of it does if the figure is
+// opaque, else the rounding to 16 bits can leave up to .0006 there.
 struct FigurePainter {
     template<class T>using Ptr=Microsoft::WRL::ComPtr<T>;
     // What the shaders know of a figure, before its curves. See figures.hlsl.

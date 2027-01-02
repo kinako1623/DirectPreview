@@ -18,7 +18,6 @@ inline float bendSquared(const D2D1_POINT_2F* p){
     d=_mm_mul_ps(d,d);
     return _mm_cvtss_f32(_mm_add_ss(d,_mm_shuffle_ps(d,d,1)));
 }
-inline float bend(const D2D1_POINT_2F* p){return std::sqrt(bendSquared(p));}
 // The n points behind the first one, with the end of the curve as the last. Takes room for cutRoom more: most curves need
 // up to four, and always making four spares a branch that nothing can predict.
 constexpr int cutRoom=4;

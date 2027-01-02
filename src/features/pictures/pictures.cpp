@@ -371,7 +371,7 @@ struct {
 uint64_t preloadMovie(Movie* movie,Context* context,uint64_t c,uint64_t d){
     const auto result=original::preloadMovie(movie,context,c,d);
     if(!watching || !readAhead)return result;
-    const auto object=context->object();
+    const auto object=static_cast<MovieObject*>(context->object());
     const int frame=context->frame();
     const UINT size=movieSize(movie);
     {

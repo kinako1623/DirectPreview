@@ -1,14 +1,19 @@
 """Write what resolve.h needs to find in any build of a host what the sources name by its address in one build.
 
     uvx --with numpy --with pefile --with capstone python resolve.py OUT.h SOURCE... [--versions DIR]
-        [--host aviutl2.exe] [--reference 2.1.22] [--rewritten 0x1e7090] [--tolerant]
+        [--host aviutl2.exe] [--reference 2.1.22] [--also 2.1.25] [--rewritten 0x1e7090] [--tolerant]
 
 DIR has one folder for each build, named by its version. Every hex constant of 5 or 6 digits in the sources is taken for
 an address in the reference build, and See<function,offset,which> for a member that this function uses. The functions they
 are in are described by a hash of the whole body without the operands that move. Data is found through an operand of
 such a function. --rewritten names functions that are not the same in every build, so only the operand that calls one
-leads there. With --tolerant the plugin also takes functions that have changed, if they are still much alike. That is a
-guess, and a wrong one can crash the host. At last every build in DIR is resolved the way resolve.h does it, and the result is printed.
+leads there. With --tolerant the plugin also takes functions that have changed, if they are still much alike, or somewhat
+alike and a text or the name of a class leads there. That is a guess, and a wrong one can crash the host.
+
+Put a new build into DIR and run this again. What has changed there since the reference build keeps its name and gets a
+second row in the table with its new form, so the plugin knows both, and the next build is compared with the newer one.
+Each of these functions is printed, because finding it was a guess as well: see that the plugin works with that build.
+--also names the builds for that, if it is not to be all that are newer than the reference. At last every build in DIR is resolved the way resolve.h does it, and the result is printed.
 
 A source NAME.hooks declares parts of a plugin, and all of their hooks but the bodies goes to NAME.hooks.h next to it:
 
@@ -48,6 +53,7 @@ import re
 import struct
 import sys
 from collections import Counter, defaultdict
+from difflib import SequenceMatcher
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -66,6 +72,8 @@ class Exe:
         pe = pefile.PE(str(path), fast_load=True)
         pe.parse_data_directories(directories=[3])
         self.image = pe.get_memory_mapped_image()
+        self.base = pe.OPTIONAL_HEADER.ImageBase
+        self.sections = {s.Name.rstrip(b"\0").decode(): (s.VirtualAddress, s.VirtualAddress + s.Misc_VirtualSize) for s in pe.sections}
         self.bodies = []  # (start, end, [(start, end) of each part]), as bodies() in resolve.h
         for e in sorted(pe.DIRECTORY_ENTRY_EXCEPTION, key=lambda e: e.struct.BeginAddress):
             a, z = e.struct.BeginAddress, e.struct.EndAddress
@@ -266,6 +274,25 @@ def similarity(a, b):
     return 2 * row[-1] / (len(a) + len(b))
 
 
+def body_key(exe, start):
+    """Bodies::key() in resolve.h: the same for functions that differ only in where something is, or in members behind 0x80."""
+    h = 0xcbf29ce484222325
+    for at, d in decoded(exe, start):
+        for value in (d[1], exe.bytes[start + at + d[7][0]]) if d[7][1] == 1 else (d[1],):
+            h = (h ^ value) * 0x100000001b3 & 0xffffffffffffffff
+    return max((h ^ h >> 32) & 0xffffffff, 1)
+
+
+def belongs(a, b):
+    """The instruction of b that belongs to each one of a, if two next to it do too or there is no other like it."""
+    to = {}
+    for block in SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks():
+        for n in range(block.size):
+            if block.size > 2 or a.count(a[block.a + n]) == b.count(a[block.a + n]) == 1:
+                to[block.a + n] = block.b + n
+    return to
+
+
 def family(exe, start):
     """How many functions are nearly the same, and which of them this one is, both 0 if there are too many."""
     tokens = [d[1] for _, d in decoded(exe, start)]
@@ -276,6 +303,45 @@ def family(exe, start):
             if 2 * sum((bag & Counter(other)).values()) >= TWIN * (len(tokens) + len(other)) and similarity(tokens, other) >= TWIN:
                 twins.append(a)
     return (len(twins), twins.index(start)) if len(twins) < 256 else (0, 0)
+
+
+def text_hash(exe, rva, unit):
+    """textHash() in resolve.h, but 0 as well if these are no readable characters."""
+    end = next((n for n in range(rva, min(rva + 400, len(exe.bytes) - 1), unit) if not any(exe.bytes[n:n + unit])), rva)
+    try:
+        text = exe.bytes[rva:end].decode("utf-16-le" if unit == 2 else "ascii")
+    except UnicodeDecodeError:
+        return 0
+    return digest(exe.bytes[rva:end], ()) if end - rva >= 6 and text.isprintable() else 0
+
+
+def clues(exe):
+    """What Clues in resolve.h finds, for every text: {text: functions that hold it} and {class: its tables of functions}."""
+    first, last = exe.sections[".text"]
+    code = np.frombuffer(exe.bytes, dtype=np.uint8)[first:last]
+    leas = np.nonzero((code[:-6] & 0xFB == 0x48) & (code[1:-5] == 0x8D) & (code[2:-4] & 0xC7 == 5))[0]
+    holders, known = defaultdict(set), {}
+    for at in map(int, leas + first):
+        to = at + 7 + struct.unpack_from("<i", exe.bytes, at + 3)[0]
+        if to not in known:
+            known[to] = {text_hash(exe, to, unit) for unit in (1, 2)} - {0} if 0 < to < len(exe.bytes) else ()
+        for text in known[to]:
+            holders[text].add(exe.owner(at))
+    first, last = exe.sections[".rdata"]
+    words = np.frombuffer(exe.bytes, dtype="<u4")[first // 4:last // 4]
+    tables, records = defaultdict(list), {}
+    for at in map(int, np.nonzero((words[:-5] == 1) & (words[5:] == np.arange(first, first + 4 * (len(words) - 5), 4)))[0] * 4 + first):
+        if 0 < (name := struct.unpack_from("<I", exe.bytes, at + 12)[0] + 16) < len(exe.bytes):
+            records[exe.base + at] = text_hash(exe, name, 1)
+    for at in range(first, last - 7, 8):
+        if name := records.get(struct.unpack_from("<Q", exe.bytes, at)[0]):
+            tables[name].append([])
+            for slot in range(at + 8, last - 7, 8):
+                to = struct.unpack_from("<Q", exe.bytes, slot)[0] - exe.base
+                if not exe.sections[".text"][0] <= to < exe.sections[".text"][1]:
+                    break
+                tables[name][-1].append(to)
+    return holders, tables
 
 
 def slots(code):
@@ -339,6 +405,9 @@ def operands(exe, start):
                 elif (o.type == x.X86_OP_MEM and i.disp_size > 1 and o.mem.disp >= MEMBER and i.mnemonic != "call"
                       and o.mem.base not in (0, x.X86_REG_RSP) and i.address not in called):
                     members[o.mem.disp].append(at + i.disp_offset)
+                elif (o.type == x.X86_OP_IMM and i.imm_size == 4 and i.mnemonic == "add" and i.operands[0].type == x.X86_OP_REG
+                      and i.operands[0].size == 8 and i.operands[0].reg != x.X86_REG_RSP and o.imm >= MEMBER):
+                    members[o.imm].append(at + i.imm_offset)  # a step to a member, as decode() has it
                 elif (o.type == x.X86_OP_IMM and i.imm_size == 4 and (i.mnemonic == "call" or i.mnemonic[0] == "j")
                       and not a <= o.imm < z):
                     mask.append(at + i.imm_offset)
@@ -472,6 +541,7 @@ def main():
     parser.add_argument("--versions", type=Path, default=Path(__file__).resolve().parent / "versions")
     parser.add_argument("--host", default="aviutl2.exe")
     parser.add_argument("--reference", default="2.1.22")
+    parser.add_argument("--also", nargs="*", help="builds whose changed functions get another row, by default all that are newer than the reference")
     parser.add_argument("--rewritten", type=lambda v: int(v, 16), nargs="*", default=[])
     parser.add_argument("--tolerant", action="store_true", help="let the plugin use functions that are only similar")
     parser.add_argument("--list", action="store_true", help="show the instructions that every See stands for")
@@ -505,12 +575,15 @@ def main():
     wanted = sorted({*wanted, *(see[0] for see in seen)})
     functions, places = {}, {}
     first, last = old.starts[0], old.bodies[-1][1]
-    values = np.lib.stride_tricks.sliding_window_view(np.frombuffer(old.image[first:last], dtype=np.uint8), 4).copy().view("<i4").ravel()
-    targets = np.arange(first + 4, first + 4 + len(values)) + values
+    targets = {}
 
-    def users(rva):
+    def users(rva, exe=old):
         """Functions with an operand that may lead to rva."""
-        return [f for f in dict.fromkeys(old.owner(first + int(at)) for at in np.nonzero(targets == rva)[0]) if f is not None]
+        first, last = exe.starts[0], exe.bodies[-1][1]
+        if exe not in targets:
+            values = np.lib.stride_tricks.sliding_window_view(np.frombuffer(exe.image[first:last], dtype=np.uint8), 4).copy().view("<i4").ravel()
+            targets[exe] = np.arange(first + 4, first + 4 + len(values)) + values
+        return [f for f in dict.fromkeys(exe.owner(first + int(at)) for at in np.nonzero(targets[exe] == rva)[0]) if f is not None]
 
     for name, rva in ((item[2], item[-1]) for part in parts for item in part.items if item[0] == "constant"):
         if len(readers := users(rva)) > 1:  # the linker keeps one of all equal constants
@@ -577,7 +650,8 @@ def main():
         at = []
         for n, (start, (_, _, _, _, _, _, member, disp, imm)) in enumerate(decoded(old, f)):
             if member and signed(f + start, disp if disp[0] else imm) == offset:
-                at.append((start + disp[0] if disp[1] and start + disp[0] in moving else 0, n, start))
+                field = disp if disp[0] else imm
+                at.append((start + field[0] if field[1] == 4 and start + field[0] in moving else 0, n, start))
         if args.list:
             print(f"{name:#x}+{offset:#x}: " + " ".join(f"{k + 1}@{a[2]:x}" for k, a in enumerate(at)))
         if places[name][2] or len(at) < max(which, 1):
@@ -601,18 +675,154 @@ def main():
         code = decoded(old, f)
         n = next((n for n, (at, d) in enumerate(code) if (at + d[0] == end if end else f + at == rva)), 0xFFFF)
         behind = not end and 0 < n < 0xFFFF and code[n - 1][1][3]
-        return f"{n - behind},{str(bool(behind)).lower()}"
+        return n - behind, bool(behind)
+
+    # Where each function is in each build, and the forms that newer builds have of it: (function, build, start, instructions).
+    seats, forms = {f: {} for f in used}, []
+
+    def look(f, size, mask, member, exact, loose, link):
+        for version, exe in exes.items():
+            hits = exe.find(size, mask, exact) or (exe.find(size, mask + member, loose) if loose else [])
+            if link:
+                caller = seats[link[0]].get(version)
+                hits = [h for h in hits if caller and h == caller + link[2] + struct.unpack_from("<i", exe.bytes, caller + link[1])[0]]
+            if len(hits) == 1:
+                seats[f].setdefault(version, hits[0])
+
+    for f in used:
+        look(f, *functions[f])
+        seats[f][args.reference] = f
+
+    def changed(f, version):
+        """Where the most similar function is between the known ones before and behind it, and how similar."""
+        exe, want = exes[version], [d[1] for _, d in decoded(old, f)]
+        near = [seats[g][version] if version in seats[g] else None for g in sorted(used)]
+        n = sorted(used).index(f)
+        low, high = next((a for a in near[n::-1] if a), 0), next((a for a in near[n:] if a), exe.bodies[-1][1])
+        size, rated = old.body(f)[1] - f, []
+        for a, z, _ in exe.bodies[bisect.bisect_right(exe.starts, low):bisect.bisect_left(exe.starts, high)]:
+            if size <= 3 * (z - a) and z - a <= 3 * size:
+                code = [d for _, d in decoded(exe, a)]
+                have = [d[1] for d in code]
+                if 2 * sum((Counter(want) & Counter(have)).values()) >= 0.4 * (len(want) + len(have)):
+                    rated.append((similarity(want, have), a, inputs(code)))
+        rated = sorted(rated, reverse=True) + [(0, 0, 0)]
+        if rated[0][0] >= 0.5 and rated[0][0] - rated[1][0] >= 0.1 and rated[0][2] == inputs([d for _, d in decoded(old, f)]):
+            return rated[0][1], rated[0][0]
+        return None, rated[0][0]
+
+    number = lambda version: [int(n) for n in re.findall(r"\d+", version)]
+    also = args.also if args.also is not None else [v for v in exes if number(v) > number(args.reference)]
+    for version in sorted(also, key=lambda v: (number(v), v), reverse=True):
+        for f in used:
+            if version not in seats[f]:
+                start, score = changed(f, version)
+                print(f"{version}: {f:#x} has changed and " + (f"is at {start:#x} now, {score:.0%} alike" if start else f"nothing there is enough like it, {score:.0%} at most"))
+                if start:
+                    exe = exes[version]
+                    mask, _, of = exe.operands(start)
+                    member = sorted({at for offsets in of.values() for at in offsets})
+                    size = exe.body(start)[1] - start
+                    exact, loose = (digest(exe.image[start:start + size], m) for m in (mask, mask + member))
+                    if exe.find(size, mask, exact) != [start]:
+                        print(f"{version}: others have the same body as {f:#x}, so it gets no row")
+                        continue
+                    loose = loose if exe.find(size, mask + member, loose) == [start] else 0
+                    look(f, size, mask, member, exact, loose, None)
+                    forms.append((f, version, start, belongs(*([d[1] for _, d in decoded(e, at)] for e, at in ((old, f), (exe, start)))),
+                                  (size, mask, member, exact, loose, None)))
+
+    def called(exe, f):
+        return {f + at + d[0] + struct.unpack_from("<i", exe.bytes, f + at + d[8][0])[0] for at, d in decoded(exe, f) if d[3] and d[4]}
+
+    def alike(f, g):
+        """How similar two functions are in percent, or 0 if it is too little to matter."""
+        a, b = ([d[1] for _, d in decoded(old, at)] for at in (f, g))
+        most = 2 * sum((Counter(a) & Counter(b)).values()) / (len(a) + len(b))
+        return round(100 * similarity(a, b)) if most >= 0.4 else 0
+
+    def leads(f):
+        """Up to two clues of each kind to a function, those that the most builds have."""
+        callers = [g for g in users(f) if g != f]
+        for how, texts in (("holds", held[f]), ("called", [t for g in callers if g in held and f in called(old, g) for t in held[g]]),
+                           ("listed", [t for t, those in found[args.reference][1].items() if any(f in table for table in those)])):
+            rated = []
+            for text in dict.fromkeys(texts):
+                few = {}
+                for version, at in seats[f].items():
+                    those = set().union(*found[version][1].get(text, ())) if how == "listed" else found[version][0].get(text, set())
+                    if how == "called":
+                        those = called(exes[version], *those) if len(those) == 1 and None not in those else set()
+                    few[version] = those if how != "holds" or len(those) == 1 else set()
+                if all(not few[v] or at in few[v] for v, at in seats[f].items()):
+                    rated.append((-sum(map(bool, few.values())), len(few[args.reference]), text, few[args.reference] - {f}))
+            yield from ((text, f, how, max((alike(f, g) for g in rest), default=0), 0, 0) for _, _, text, rest in sorted(rated)[:2])
+
+    keys = {}
+
+    def sole(version):
+        """The key of every function of a build, or 0 if others have the same."""
+        if version not in keys:
+            every = [body_key(exes[version], a) for a in exes[version].starts]
+            once = Counter(every)
+            keys[version] = [k if once[k] == 1 else 0 for k in every]
+        return keys[version]
+
+    def aim(exe, key, size, at):
+        """Bodies::aim() in resolve.h."""
+        those = [a for a in exe.by_size.get(size, ()) if body_key(exe, a) == key]
+        d = next((d for n, d in decoded(exe, those[0]) if n == at and (d[4] or d[5])), None) if len(those) == 1 else None
+        field = d and (d[8] if d[4] else d[7])
+        return d and those[0] + at + d[0] + int.from_bytes(exe.bytes[those[0] + at + field[0]:those[0] + at + sum(field)], "little", signed=True)
+
+    def pointers(f, home, exe, start):
+        """Up to two instructions and two places in tables that lead to a function, those that the most builds have."""
+        known = dict(zip(exe.starts, sole(home)))
+        rated = []
+        for g in [g for g in users(start, exe) if g != start and known[g]][:20]:
+            size = exe.body(g)[1] - g
+            for at, d in decoded(exe, g):
+                if (d[4] or d[5]) and aim(exe, known[g], size, at) == start:
+                    to = [(aim(exes[v], known[g], size, at), seat) for v, seat in seats[f].items()]
+                    if all(a in (None, seat) for a, seat in to):
+                        rated.append((-sum(a is not None for a, _ in to), known[g], f, "aimed", 0, size, at))
+                    break
+        yield from ((text, *rest) for _, text, *rest in sorted(rated)[:2])
+        rated = []
+        for name, tables in found[home][1].items():
+            for size, at in {(len(table), table.index(start)) for table in tables if start in table}:
+                to = [({table[at] for table in found[v][1].get(name, ()) if len(table) == size}, seat) for v, seat in seats[f].items()]
+                if all(len(those) != 1 or seat in those for those, seat in to) and {start} in [those for those, _ in to]:
+                    rated.append((-sum(len(those) == 1 for those, _ in to), name, f, "placed", 0, size, at))
+        yield from ((text, *rest) for _, text, *rest in sorted(rated)[:2])
+
+    hints, around = [], []
+    if args.tolerant:
+        found = {version: clues(exe) for version, exe in exes.items()}
+        held = defaultdict(list)
+        for text, those in found[args.reference][0].items():
+            if len(those) == 1:
+                held[next(iter(those))].append(text)
+        hints = [hint for f in used for hint in leads(f)]
+        order = [*sorted(also, key=lambda v: (number(v), v), reverse=True), args.reference]
+        for f in used:
+            home = next(v for v in order if v in seats[f])  # the newest build that has the function
+            exe, start = exes[home], seats[f][home]
+            n, near = bisect.bisect_left(exe.starts, start), [0] * 8 + sole(home) + [0] * 8
+            around.append((f, near[n:n + 8][::-1], near[n + 9:n + 17]))
+            hints += pointers(f, home, exe, start)
 
     refs, operand, tokens = [], [], []
     out = [f"// Generated by resolve.py from {args.host} {args.reference}. Do not edit.", "#pragma once",
            '#include "resolve.h"', "struct Known {",
            f"static constexpr bool tolerant={str(args.tolerant).lower()};", "static constexpr avihook::KnownFunction functions[]={"]
-    for f in used:
-        size, mask, member, exact, loose, link = functions[f]
+    newer = {version: n for n, version in enumerate(sorted({v for _, v, *_ in forms}, key=lambda v: (number(v), v)), 1)}
+    for f, version, start, _, (size, mask, member, exact, loose, link) in [(f, args.reference, f, None, functions[f]) for f in used] + forms:
         parent = f"{index[link[0]]},{link[1]},{link[2]}" if link else "-1,0,0"
-        code = [d for _, d in decoded(old, f)]
+        exe = exes[version]
+        code = [d for _, d in decoded(exe, start)]
         out.append(f"{{{f:#x},0x{exact:016x},0x{loose:016x},{size},{len(refs)},{len(mask)},{len(operand)},{len(member)},"
-                   f"{len(tokens)},{len(code)},{inputs(code)},{','.join(map(str, family(old, f) if args.tolerant else (0, 0)))},{parent}}},")
+                   f"{len(tokens)},{len(code)},{inputs(code)},{','.join(map(str, family(exe, start) if args.tolerant else (0, 0)))},{parent},{newer.get(version, 0)}}},")
         tokens += [d[1] for d in code]
         refs += mask
         operand += member
@@ -620,28 +830,62 @@ def main():
     lines = lambda values: [",".join(map(str, values[i:i + 24])) + "," for i in range(0, len(values), 24)] or ["0"]
     out += ["};", "static constexpr uint16_t refs[]={", *lines(refs), "};",
             "static constexpr uint16_t memberOperands[]={", *lines(operand), "};",
-            *(["static constexpr uint16_t tokens[]={", *lines(tokens), "};"] if args.tolerant else []),
+            *(["static constexpr uint16_t tokens[]={", *lines(tokens), "};", "static constexpr avihook::KnownClue clues[]={",
+               *([f"{{0x{text:016x},{f:#x},avihook::Clue::{how},{','.join(map(str, rest))}}}," for text, f, how, *rest in hints] or ["{}"]), "};",
+               "static constexpr avihook::KnownAround around[]={",
+               *(f"{{{f:#x},{{{{{','.join(map(str, before))}}},{{{','.join(map(str, behind))}}}}}}}," for f, before, behind in around), "};"] if args.tolerant else []),
             "static constexpr avihook::KnownPlace places[]={"]
     rows = 0
     for rva, (f, at, end) in sorted(places.items()):
         ways = [(f, at, end)]
         if end:  # other functions that lead there, in case this one changes
             ways += [(g, *old.operands(g)[1][rva]) for g in used if g != f and rva in old.operands(g)[1]][:2]
-        out += [f"{{{rva:#x},{index[g]},{a},{z},{instruction(g, rva, z)}}}," for g, a, z in ways]
+        ways = [(index[g], a, z, *instruction(g, rva, z)) for g, a, z in ways]
+        # The same place in the other forms of these functions.
+        for row, (g, version, start, to, _) in enumerate(forms, len(used)):
+            for i, a, z, n, behind in [way for way in ways if way[0] == index[g]]:
+                code = decoded(exes[version], start)
+                if not a and not z:
+                    ways.append((row, 0, 0, 0xFFFF, False))
+                elif n in to and (not z or code[to[n]][1][4] or code[to[n]][1][5]):
+                    at, d = code[to[n]]
+                    ways.append((row, at + (d[8] if d[4] else d[7])[0], at + d[0], to[n], False) if z else (row, at + d[0] * behind, 0, to[n], behind))
+                else:
+                    print(f"{version}: {rva:#x} has no counterpart in the new form of {g:#x}")
+        out += [f"{{{rva:#x},{i},{a},{z},{n},{str(behind).lower()}}}," for i, a, z, n, behind in ways]
         rows += len(ways)
     out += ["};", "static constexpr avihook::KnownMember members[]={"]
-    out += [f"{{{name:#x},{offset:#x},{which},{f},{at},{n}}}," for name, offset, which, f, at, n in members] or ["{}"]
+    rest = []
+    for name, offset, which, f, at, n in members:
+        rest.append(f"{{{name:#x},{offset:#x},{which},{offset:#x},{f},{at},{n}}},")
+        for row, (g, version, start, to, (_, _, moving, *_)) in enumerate(forms, len(used)):
+            if index[g] != f:
+                continue
+            exe, code, seen_at = exes[version], decoded(exes[version], start), []
+            for _, k, _ in witnesses[at:at + n]:
+                if k in to and code[to[k]][1][6]:
+                    where, d = code[to[k]]
+                    field = d[7] if d[7][0] else d[8]
+                    seen_at.append((int.from_bytes(exe.bytes[start + where + field[0]:start + where + sum(field)], "little", signed=True),
+                                    (where + field[0] if field[1] == 4 and where + field[0] in moving else 0, to[k], where)))
+            if len({now for now, _ in seen_at}) == 1:
+                rest.append(f"{{{name:#x},{offset:#x},{which},{seen_at[0][0]:#x},{row},{len(witnesses)},{len(seen_at)}}},")
+                witnesses += [w for _, w in seen_at]
+            else:
+                print(f"{version}: the new form of {g:#x} does not tell where {offset:#x} is")
+    out += rest or ["{}"]
     out += ["};", "static constexpr avihook::KnownWitness witnesses[]={",
             *([f"{{{at},{n}}}," for at, n, _ in witnesses] or ["{}"]), "};", "};", ""]
     args.out.write_text("\n".join(out), encoding="utf-8", newline="\n")
     for path, (includes, of) in hooks.items():
         path.with_name(path.name + ".h").write_text(header(path, includes, of, files, args.out), encoding="utf-8", newline="\n")
-    print(f"{len(places)} places in {rows} ways, {len(members)} members, {len(used)} functions, {len(refs)} operands that move, {len(operand)} of members")
+    print(f"{len(places)} places in {rows} ways, {len(members)} members, {len(used)} functions, {len(refs)} operands that move, {len(operand)} of members, {len(hints)} clues to {len({f for _, f, *_ in hints})} functions")
 
     for version, exe in exes.items():
         at, how = {}, {}
-        for f in used:
-            size, mask, member, exact, loose, link = functions[f]
+        for f, (size, mask, member, exact, loose, link) in [*functions.items(), *((f, form) for f, _, _, _, form in forms)]:
+            if f in at:
+                continue
             hits = [exe.find(size, mask, exact), exe.find(size, mask + member, loose) if loose else []]
             if link:
                 parent = at.get(link[0])

@@ -50,7 +50,7 @@ inline std::span<const uint8_t> entryBytes(const nsb::Image& image,
         if (link+sizeof(RUNTIME_FUNCTION)>image.size()) break;
         RUNTIME_FUNCTION parent;
         std::memcpy(&parent,image.at(static_cast<uint32_t>(link)),sizeof(parent));
-        auto end=table.begin()+i;
+        auto end=table.end(); // the part that this one belongs to may come later
         auto owner=std::lower_bound(table.begin()+first,end,parent.BeginAddress,
             [](const auto& f,uint32_t pos){return f.BeginAddress<pos;});
         if (owner==end || std::memcmp(&*owner,&parent,sizeof(parent))) break;

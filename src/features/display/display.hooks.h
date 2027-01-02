@@ -13,7 +13,7 @@ struct Panel;
 struct Shown;
 struct ColorService;
 struct Player {
-    using Members=Build::Layout<avihook::See<0x28ba70,0x370,0>,avihook::See<0x28ba70,0x3a9,0>>;
+    using Members=Build::Layout<avihook::See<0x28ba70,0x370,0>,avihook::See<0x28bec0,0x370,0>,avihook::See<0x28ba70,0x3a9,0>,avihook::See<0x28bec0,0x3a9,0>>;
     int& kind() const {return avihook::member<int>(this,Members::at<0x370>());}
     bool& again() const {return avihook::member<bool>(this,Members::at<0x3a9>());}
 };
@@ -47,7 +47,7 @@ inline const uint8_t* shownByScene(){return Build::at<0x8fd41>();}
 inline bool hasAll([[maybe_unused]] const nsb::Image& file) {
     return targets::hasAll(file)
         && pictures::hasAll(file)
-        && Build::ready(file,{0x1f0c40,0x830e0,0x28b870,0x1f21f0,0x1f2a70,0x1f2880,0x28ba35,0x89d80,0x8fd41,0x28ba30,0x89d7b,0x8fd3c,0x1f0da0,0x1e6320,0x28ba70})
+        && Build::ready(file,{0x1f0c40,0x830e0,0x28b870,0x1f21f0,0x1f2a70,0x1f2880,0x28ba35,0x89d80,0x8fd41,0x28ba30,0x89d7b,0x8fd3c})
         && Player::Members::sound()
         && Panel::Members::sound()
         && Shown::Members::sound()
@@ -90,7 +90,7 @@ struct Scene {
     int& scale() const {return avihook::member<int>(this,Members::at<0x98>());}
 };
 struct Voice {
-    using Members=Build::Layout<avihook::See<0x2077e0,0x20,0>,avihook::See<0x2077e0,0x70,0>>;
+    using Members=Build::Layout<avihook::See<0x28c170,0x20,0>,avihook::See<0x28c170,0x70,0>>;
     uint64_t& queued() const {return avihook::member<uint64_t>(this,Members::at<0x20>());}
     IXAudio2SourceVoice*& source() const {return avihook::member<IXAudio2SourceVoice*>(this,Members::at<0x70>());}
 };
@@ -115,7 +115,7 @@ inline const uint8_t* startsTimer(){return Build::at<0x28afac>();}
 inline avihook::Patch pollWindow;
 inline bool hasAll([[maybe_unused]] const nsb::Image& file) {
     return memories::hasAll(file)
-        && Build::ready(file,{0x28ba70,0x7f370,0x28bec0,0x2eb4c4,0x2eb490,0x2f98b0,0x2df918,0x2df920,0x28afac,0x4c6f98,0x28afa7,0x28b6f0,0x2077e0})
+        && Build::ready(file,{0x28ba70,0x7f370,0x28bec0,0x2eb4c4,0x2eb490,0x2f98b0,0x2df918,0x2df920,0x28afac,0x4c6f98,0x28afa7})
         && Build::ready(file,{0x28c170,0x2078d0},avihook::Match::loose)
         && avihook::member<double>(Build::at<0x4c6f98>(),0)==0.016
         && Player::Members::sound()

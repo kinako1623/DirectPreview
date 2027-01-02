@@ -9,10 +9,10 @@ call void dropColorTarget(void* at) = 0x1f2880
 place readForPlayback = 0x28ba35
 place shownByPlayer = 0x89d80
 place shownByScene = 0x8fd41
-check 0x28ba30, 0x89d7b, 0x8fd3c, 0x1f0da0, 0x1e6320, 0x28ba70
+check 0x28ba30, 0x89d7b, 0x8fd3c
 struct Player
-    int kind = 0x370 in 0x28ba70
-    bool again = 0x3a9 in 0x28ba70
+    int kind = 0x370 in 0x28ba70 0x28bec0
+    bool again = 0x3a9 in 0x28ba70 0x28bec0
 struct Panel // Layout::valid() finds out if the window at 0x38 and the box at 0x50 have moved
     seen 0xb8 in 0x830e0
     const int* zoom = 0xe0
@@ -36,7 +36,7 @@ call int lock(void* mutex) = 0x2df918
 call int unlock(void* mutex) = 0x2df920
 place startsTimer = 0x28afac
 constant double pollWindow from 0.016 to 0.001 = 0x4c6f98
-check 0x28afa7, 0x28b6f0, 0x2077e0
+check 0x28afa7
 struct Player
     Voice* voice = 0x10 in 0x28c170#1
     BYTE mutex = 0x278 in 0x28ba70
@@ -56,5 +56,5 @@ struct Scene
     int rate = 0x94 in 0x28ba70
     int scale = 0x98 in 0x28ba70
 struct Voice
-    uint64_t queued = 0x20 in 0x2077e0
-    IXAudio2SourceVoice* source = 0x70 in 0x2077e0
+    uint64_t queued = 0x20 in 0x28c170
+    IXAudio2SourceVoice* source = 0x70 in 0x28c170
